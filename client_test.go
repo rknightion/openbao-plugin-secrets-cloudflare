@@ -243,7 +243,7 @@ func TestDeleteTokenPropagatesRealErrors(t *testing.T) {
 // lockout) or an unparseable Retry-After returns the 429 *cfError at once
 // without sleeping or retrying.
 func TestDo429RetryAfterAboveCapReturnsImmediately(t *testing.T) {
-	for _, header := range []string{"11", "300", "not-a-date-or-int", "-5"} {
+	for _, header := range []string{"11", "300", "18446744074", "99999999999999999999999999", "not-a-date-or-int", "-5"} {
 		t.Run("retry_after_"+header, func(t *testing.T) {
 			var calls int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

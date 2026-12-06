@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -150,9 +151,12 @@ func parseRetryAfter(resp *http.Response, now time.Time) (wait time.Duration, pr
 	if v == "" {
 		return 0, false, true
 	}
-	if secs, err := strconv.Atoi(v); err == nil {
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
 		if secs < 0 {
 			return 0, true, false
+		}
+		if secs > math.MaxInt64/int64(time.Second) {
+			return math.MaxInt64, true, true
 		}
 		return time.Duration(secs) * time.Second, true, true
 	}

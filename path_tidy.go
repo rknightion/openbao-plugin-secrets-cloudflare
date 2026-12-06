@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -106,8 +107,12 @@ already running.`,
 
 func (b *cloudflareBackend) pathTidyUpdate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	b.tidyMu.Lock()
+	closed := b.tidyClosed
 	alreadyRunning := b.tidyRunning
 	b.tidyMu.Unlock()
+	if closed {
+		return nil, errors.New("backend is shutting down")
+	}
 	if alreadyRunning {
 		return nil, logical.CodedError(http.StatusConflict, "a tidy pass is already running")
 	}
@@ -125,6 +130,11 @@ func (b *cloudflareBackend) pathTidyUpdate(ctx context.Context, req *logical.Req
 	done := make(chan struct{})
 
 	b.tidyMu.Lock()
+	if b.tidyClosed {
+		b.tidyMu.Unlock()
+		cancel()
+		return nil, errors.New("backend is shutting down")
+	}
 	if b.tidyRunning {
 		b.tidyMu.Unlock()
 		cancel()
@@ -174,7 +184,7 @@ func (b *cloudflareBackend) periodicFunc(ctx context.Context, req *logical.Reque
 
 	now := b.currentTime()
 	b.tidyMu.Lock()
-	skip := b.tidyRunning || now.Sub(b.tidyLastStart) < tidyInterval
+	skip := b.tidyClosed || b.tidyRunning || now.Sub(b.tidyLastStart) < tidyInterval
 	b.tidyMu.Unlock()
 	if skip {
 		return nil
@@ -193,7 +203,7 @@ func (b *cloudflareBackend) periodicFunc(ctx context.Context, req *logical.Reque
 	done := make(chan struct{})
 
 	b.tidyMu.Lock()
-	if b.tidyRunning || passStart.Sub(b.tidyLastStart) < tidyInterval {
+	if b.tidyClosed || b.tidyRunning || passStart.Sub(b.tidyLastStart) < tidyInterval {
 		b.tidyMu.Unlock()
 		cancel()
 		return nil
@@ -212,6 +222,7 @@ func (b *cloudflareBackend) periodicFunc(ctx context.Context, req *logical.Reque
 // down and waits for its goroutine to exit.
 func (b *cloudflareBackend) clean(ctx context.Context) {
 	b.tidyMu.Lock()
+	b.tidyClosed = true
 	cancel := b.tidyCancel
 	done := b.tidyDone
 	b.tidyMu.Unlock()
@@ -369,7 +380,7 @@ func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, p
 			} else {
 				res.TotalCount = res.Listed
 			}
-			res.Error = tidyErrorString(err)
+			res.Error = tidyErrorString(err, target)
 			return res
 		}
 
@@ -385,8 +396,14 @@ func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, p
 			if page >= info.TotalPages {
 				break
 			}
-		} else if len(tokens) < listTokensPerPage {
-			break
+		} else {
+			perPage := listTokensPerPage
+			if info != nil && info.PerPage > 0 {
+				perPage = info.PerPage
+			}
+			if len(tokens) < perPage {
+				break
+			}
 		}
 		if page >= maxTidyPages {
 			res.Listed = len(allTokens)
@@ -424,7 +441,7 @@ func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, p
 	for _, tok := range matched {
 		found, err := client.deleteToken(ctx, target.scope, tok.ID)
 		if err != nil {
-			res.Error = tidyErrorString(err)
+			res.Error = tidyErrorString(err, target)
 			break
 		}
 		if found {
@@ -439,24 +456,53 @@ func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, p
 
 // shouldTidyToken decides whether a listed token is eligible for deletion.
 // A token is deleted ONLY when it has a non-empty ID, its name has the strict
-// "obao-" prefix, it has a non-nil expires_on timestamp, and that timestamp is
-// strictly before the start of the tidy pass.
+// "obao-" prefix, it has a non-nil, non-zero expires_on timestamp, and that
+// timestamp is strictly before the start of the tidy pass.
 func shouldTidyToken(tok tokenSummary, passStart time.Time) bool {
 	return tok.ID != "" &&
 		strings.HasPrefix(tok.Name, tokenNamePrefix) &&
 		tok.ExpiresOn != nil &&
+		!tok.ExpiresOn.IsZero() &&
 		tok.ExpiresOn.Before(passStart)
 }
 
-// tidyErrorString formats an error for tidy/status without disclosing request
-// URLs (which embed account IDs in /accounts/{id}/tokens paths).
-func tidyErrorString(err error) string {
+// tidyErrorString formats an error for tidy/status and logs without disclosing
+// request URLs, account IDs (matched case-insensitively), or parent tokens.
+func tidyErrorString(err error, target tidyTarget) string {
 	if err == nil {
 		return ""
 	}
+	var msg string
 	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		return fmt.Sprintf("cloudflare API request failed: %s", urlErr.Err.Error())
+	if errors.As(err, &urlErr) {
+		if urlErr.Err != nil {
+			msg = fmt.Sprintf("cloudflare API request failed: %s", urlErr.Err.Error())
+		} else {
+			msg = "cloudflare API request failed"
+		}
+	} else {
+		msg = err.Error()
 	}
-	return err.Error()
+
+	if target.scope.AccountID != "" {
+		msg = scrubCaseInsensitive(msg, target.scope.AccountID)
+		if escaped := url.PathEscape(target.scope.AccountID); escaped != target.scope.AccountID {
+			msg = scrubCaseInsensitive(msg, escaped)
+		}
+	}
+	if target.parentToken != "" {
+		msg = strings.ReplaceAll(msg, target.parentToken, "[redacted]")
+	}
+	return msg
+}
+
+func scrubCaseInsensitive(s, needle string) string {
+	if s == "" || needle == "" {
+		return s
+	}
+	re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(needle))
+	if err != nil {
+		return s
+	}
+	return re.ReplaceAllLiteralString(s, "[redacted]")
 }

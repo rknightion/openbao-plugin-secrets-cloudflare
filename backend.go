@@ -52,6 +52,7 @@ type cloudflareBackend struct {
 
 	// Tidy pass state (active node only; guarded by tidyMu).
 	tidyMu        sync.Mutex
+	tidyClosed    bool
 	tidyRunning   bool
 	tidyLastStart time.Time
 	tidyLastPass  *tidyPassResult

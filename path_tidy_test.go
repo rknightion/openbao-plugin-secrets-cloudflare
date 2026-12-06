@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -966,5 +967,252 @@ func TestTidyStandbyForwarding(t *testing.T) {
 	}
 	if got := apiCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 Cloudflare API calls from standby, got %d", got)
+	}
+}
+
+// TestTidySelectionRawJSONMissingNullAndZeroExpiry proves that raw Cloudflare
+// JSON tokens with omitted expires_on, null expires_on, or the Go zero
+// timestamp "0001-01-01T00:00:00Z" are NEVER deleted.
+func TestTidySelectionRawJSONMissingNullAndZeroExpiry(t *testing.T) {
+	passStart := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+	clk := newFakeClock(passStart)
+
+	var (
+		mu      sync.Mutex
+		deleted []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/accounts/"+testAccountID+"/tokens":
+			writeEnvelope(w, http.StatusOK, `{
+				"success": true,
+				"result": [
+					{"id":"keep-omitted","name":"obao-omitted-1-11111111","status":"active"},
+					{"id":"keep-null","name":"obao-null-1-22222222","status":"active","expires_on":null},
+					{"id":"keep-zero","name":"obao-zero-1-33333333","status":"active","expires_on":"0001-01-01T00:00:00Z"},
+					{"id":"del-real","name":"obao-real-1-44444444","status":"expired","expires_on":"2026-12-06T12:00:00Z"}
+				],
+				"result_info": {"page":1,"per_page":50,"count":4,"total_count":4,"total_pages":1}
+			}`)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/accounts/"+testAccountID+"/tokens/"):
+			id := strings.TrimPrefix(r.URL.Path, "/accounts/"+testAccountID+"/tokens/")
+			mu.Lock()
+			deleted = append(deleted, id)
+			mu.Unlock()
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"`+id+`"}}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	b, storage := newTidyTestBackend(t, srv.URL, clk)
+	ctx := context.Background()
+	mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+		"cloudflare_account_id": testAccountID,
+		"cloudflare_api_token":  "parent",
+	})
+
+	resp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.UpdateOperation,
+		Path:      "tidy",
+		Storage:   storage,
+	})
+	if err != nil {
+		t.Fatalf("tidy: %v", err)
+	}
+	assertTidyAcceptedResponse(t, resp)
+	waitForTidyDone(t, b)
+
+	mu.Lock()
+	gotDeleted := slices.Clone(deleted)
+	mu.Unlock()
+	if !slices.Equal(gotDeleted, []string{"del-real"}) {
+		t.Fatalf("deleted = %v, want [del-real] (omitted, null, and zero expires_on must all be kept)", gotDeleted)
+	}
+}
+
+// TestTidyErrorScrubbing verifies that account_id (case-insensitively) and
+// parentToken are scrubbed from tidy/status even when Cloudflare echoes them in
+// a *cfError message or when a *url.Error has a nil inner Err.
+func TestTidyErrorScrubbing(t *testing.T) {
+	const (
+		acctID      = "0123456789abcdef0123456789abcdef"
+		parentToken = "cf-secret-parent-token-value-9999"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Simulate Cloudflare error 7003 echoing both the account_id (in
+		// mixed/upper case) and the parent token in the error message.
+		writeEnvelope(w, http.StatusBadRequest, fmt.Sprintf(
+			`{"success":false,"errors":[{"code":7003,"message":"Could not route to /accounts/%s/tokens (%s) for token %s"}]}`,
+			acctID, strings.ToUpper(acctID), parentToken,
+		))
+	}))
+	defer srv.Close()
+
+	b, storage := newTidyTestBackend(t, srv.URL, newFakeClock(time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)))
+	ctx := context.Background()
+	mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+		"cloudflare_account_id": acctID,
+		"cloudflare_api_token":  parentToken,
+	})
+
+	resp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.UpdateOperation,
+		Path:      "tidy",
+		Storage:   storage,
+	})
+	if err != nil {
+		t.Fatalf("tidy: %v", err)
+	}
+	assertTidyAcceptedResponse(t, resp)
+	waitForTidyDone(t, b)
+
+	status := readTidyStatus(t, b, storage)
+	rawJSON, err := json.Marshal(status)
+	if err != nil {
+		t.Fatalf("marshal status: %v", err)
+	}
+	lowerStatus := strings.ToLower(string(rawJSON))
+	if strings.Contains(lowerStatus, strings.ToLower(acctID)) {
+		t.Fatalf("tidy/status leaked account_id: %s", string(rawJSON))
+	}
+	if strings.Contains(string(rawJSON), parentToken) {
+		t.Fatalf("tidy/status leaked parentToken: %s", string(rawJSON))
+	}
+	if !strings.Contains(string(rawJSON), "[redacted]") {
+		t.Fatalf("expected [redacted] placeholder in scrubbed error, got: %s", string(rawJSON))
+	}
+
+	// Also verify *url.Error with nil inner Err does not fall through to urlErr.Error().
+	nilInner := &url.Error{
+		Op:  http.MethodGet,
+		URL: "https://api.cloudflare.com/client/v4/accounts/" + acctID + "/tokens",
+		Err: nil,
+	}
+	scrubbed := tidyErrorString(nilInner, tidyTarget{
+		scope:       tokenScope{Type: tokenTypeAccount, AccountID: acctID},
+		parentToken: parentToken,
+	})
+	if strings.Contains(strings.ToLower(scrubbed), strings.ToLower(acctID)) || strings.Contains(scrubbed, "api.cloudflare.com") {
+		t.Fatalf("tidyErrorString with nil urlErr.Err leaked URL/account_id: %q", scrubbed)
+	}
+}
+
+// TestTidyPaginationFallbackUsesResultInfoPerPage verifies that when
+// result_info omits total_pages (0) but specifies per_page, pagination stops
+// based on result_info.per_page rather than hardcoding 50.
+func TestTidyPaginationFallbackUsesResultInfoPerPage(t *testing.T) {
+	passStart := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+	clk := newFakeClock(passStart)
+	future := passStart.Add(time.Hour)
+
+	var pagesSeen []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		mu.Lock()
+		pagesSeen = append(pagesSeen, page)
+		mu.Unlock()
+		switch page {
+		case "1":
+			body, _ := json.Marshal(map[string]any{
+				"success": true,
+				"result": []tokenSummary{
+					{ID: "t1", Name: "obao-a-1-11111111", ExpiresOn: &future},
+					{ID: "t2", Name: "obao-b-1-22222222", ExpiresOn: &future},
+				},
+				"result_info": resultInfo{Page: 1, PerPage: 2, Count: 2, TotalCount: 3, TotalPages: 0},
+			})
+			writeEnvelope(w, http.StatusOK, string(body))
+		case "2":
+			body, _ := json.Marshal(map[string]any{
+				"success": true,
+				"result": []tokenSummary{
+					{ID: "t3", Name: "obao-c-1-33333333", ExpiresOn: &future},
+				},
+				"result_info": resultInfo{Page: 2, PerPage: 2, Count: 1, TotalCount: 3, TotalPages: 0},
+			})
+			writeEnvelope(w, http.StatusOK, string(body))
+		default:
+			t.Errorf("unexpected page %q", page)
+			writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	b, storage := newTidyTestBackend(t, srv.URL, clk)
+	ctx := context.Background()
+	mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+		"cloudflare_account_id": testAccountID,
+		"cloudflare_api_token":  "parent",
+	})
+
+	resp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.UpdateOperation,
+		Path:      "tidy",
+		Storage:   storage,
+	})
+	if err != nil {
+		t.Fatalf("tidy: %v", err)
+	}
+	assertTidyAcceptedResponse(t, resp)
+	waitForTidyDone(t, b)
+
+	mu.Lock()
+	gotPages := slices.Clone(pagesSeen)
+	mu.Unlock()
+	if !slices.Equal(gotPages, []string{"1", "2"}) {
+		t.Fatalf("pages requested = %v, want [1 2]", gotPages)
+	}
+	status := readTidyStatus(t, b, storage)
+	tgt := status["last_pass"].(map[string]any)["targets"].([]map[string]any)[0]
+	if tgt["listed"] != 3 || tgt["total_count"] != 3 {
+		t.Fatalf("unexpected counts: %#v", tgt)
+	}
+}
+
+// TestTidyClosedPreventsNewPass verifies that once Clean has been called on the
+// backend, neither manual tidy nor periodicFunc starts a new pass.
+func TestTidyClosedPreventsNewPass(t *testing.T) {
+	var apiCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		writeEnvelope(w, http.StatusOK, `{"success":true,"result":[],"result_info":{"page":1,"per_page":50,"count":0,"total_count":0,"total_pages":1}}`)
+	}))
+	defer srv.Close()
+
+	t0 := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	clk := newFakeClock(t0)
+	b, storage := newTidyTestBackend(t, srv.URL, clk)
+	ctx := context.Background()
+	mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+		"cloudflare_account_id": testAccountID,
+		"cloudflare_api_token":  "parent",
+	})
+
+	b.Cleanup(ctx)
+
+	// Manual tidy after Clean must fail without calling Cloudflare.
+	if _, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.UpdateOperation,
+		Path:      "tidy",
+		Storage:   storage,
+	}); err == nil {
+		t.Fatal("expected error from tidy after Cleanup, got nil")
+	}
+
+	// Periodic tick after Clean must silently no-op without calling Cloudflare.
+	clk.Set(t0.Add(2 * time.Hour))
+	if _, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.RollbackOperation,
+		Storage:   storage,
+	}); err != nil {
+		t.Fatalf("periodic tick after Cleanup: %v", err)
+	}
+	if got := apiCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 API calls after Cleanup, got %d", got)
 	}
 }
