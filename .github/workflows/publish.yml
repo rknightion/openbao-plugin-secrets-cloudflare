@@ -33,11 +33,12 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
           # RELEASE_TAG is interpolated into a multi-line `tags: |` block
-          # further down. A dispatch input containing a newline could append
-          # an arbitrary extra image tag, so reject anything that isn't a
-          # single line matching a version tag.
-          if [[ "$(printf '%s' "$RELEASE_TAG" | wc -l)" -ne 0 ]] || ! [[ "$RELEASE_TAG" =~ ^v[0-9] ]]; then
-            echo "::error::resolved tag '$RELEASE_TAG' is not a single line matching ^v[0-9] -- refusing to build/push" >&2
+          # further down. A dispatch input containing a newline, comma, or
+          # unexpected characters could split or append an arbitrary extra
+          # image tag, so reject anything that isn't a single line matching a
+          # strict semver tag.
+          if [[ "$(printf '%s' "$RELEASE_TAG" | wc -l)" -ne 0 ]] || ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::resolved tag '$RELEASE_TAG' is not a single line matching strict semver -- refusing to build/push" >&2
             exit 1
           fi
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
