@@ -32,14 +32,14 @@ plugin_auto_download = true
 plugin_auto_register = true
 
 plugin "secret" "openbao-plugin-secrets-cloudflare" {
-  image       = "ghcr.io/rknightion/openbao-plugin-secrets-cloudflare"
+  image       = "ghcr.io/rknightion/openbao-plugin-secrets-cloudflare:v0.1.0@sha256:<image-digest>"
   version     = "v0.1.0"
   binary_name = "openbao-plugin-secrets-cloudflare"
   sha256sum   = "<binary sha256 from release checksums.txt>"
 }
 ```
 
-You can also pin an immutable OCI image digest (`image = "ghcr.io/rknightion/openbao-plugin-secrets-cloudflare@sha256:<image-digest>"`) alongside `sha256sum` (the SHA-256 checksum of the extracted binary for your OS/architecture from `checksums.txt`). Ensure `plugin_directory` is writable by the OpenBao process.
+Pin both the immutable OCI image digest (`@sha256:<image-digest>`) and `sha256sum` (the SHA-256 checksum of the extracted binary for your OS/architecture from `checksums.txt`), alongside `version` and `binary_name`. Ensure `plugin_directory` is writable by the OpenBao process.
 
 Once OpenBao starts, enable the secrets engine:
 
@@ -112,7 +112,7 @@ bao write cloudflare/role/dns-editor \
         "effect": "allow",
         "permission_groups": [
           {"id": "c8fed203ed3043cba015a93ad1616f1f"},
-          {"id": "82e64a83756745bbbb1c9c2701bf816b"}
+          {"id": "4755a26eedb94da69e1066d98aa820be"}
         ],
         "resources": {
           "com.cloudflare.api.account.zone.<zone-id>": "*"

@@ -106,7 +106,7 @@ Cloudflare enforces a **500-token** quota per account (and a **50-token** quota 
 
   ```sh
   bao write sys/quotas/rate-limit/cloudflare-creds \
-      path="cloudflare/creds/" \
+      path="cloudflare/creds/*" \
       rate=5 \
       interval="1m"
   ```

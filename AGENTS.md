@@ -141,8 +141,8 @@ that work; nothing here depends on it.
   or paths, or non-documentation IP addresses.
 - Use only RFC 5737 IPv4 documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`)
   and RFC 3849 IPv6 documentation ranges (`2001:db8::/32`) in examples and tests.
-- Run `python3 .github/privacy/sweep --staged` before committing (and `python3 .github/privacy/sweep --all`
-  when sweeping all added lines over base).
+- Run `python3 .github/privacy/sweep --staged` before committing (and `python3 .github/privacy/sweep --base origin/main`
+  when sweeping all added lines over base, or `--files <paths>` for whole files).
 
 ## Licence boundary and upstream attribution
 
