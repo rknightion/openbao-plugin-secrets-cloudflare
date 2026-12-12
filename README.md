@@ -180,6 +180,7 @@ token_name         obao-dns-editor-1733497200-a1b2c3d4
 
 - **Token naming**: Minted tokens are named `obao-<role>-<unix>-<8 hex>` (role truncated to 64 runes, followed by the Unix timestamp and 4 random bytes in hex, 89 characters maximum). The `obao-` prefix distinguishes tokens owned by this plugin during tidy passes.
 - **Lease lifecycle and backstop**: Each minted token is leased by OpenBao. Renewals (`bao lease renew <lease_id>`) stay capped by the effective `ttl` and `max_ttl` recorded at mint time. When the lease expires or is revoked (`bao lease revoke <lease_id>`), OpenBao deletes the token from Cloudflare (treating HTTP 404 as already revoked so leases never wedge). Cloudflare `expires_on` is set to `now + effective_max_ttl + 5m` as a backstop if OpenBao never revokes.
+- **Shared quota headroom**: Before each mint, the plugin reads Cloudflare's shared token count, including expired tokens, and refuses creation once 90% of the account or user allocation is occupied. The check and create are serialized within the mount so concurrent credential requests cannot race through the remaining budget. Revocation and tidy make capacity available to later requests by deleting tokens from Cloudflare.
 
 ## R2 S3 Credentials
 

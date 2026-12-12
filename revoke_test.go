@@ -18,6 +18,8 @@ func TestRevokeGracefulWhenConfigDeleted(t *testing.T) {
 	var deleteCalled bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens"):
+			writeTokenCountEnvelope(w, 0)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens"):
 			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok","value":"val","name":"n"}}`)
 		case r.Method == http.MethodDelete:

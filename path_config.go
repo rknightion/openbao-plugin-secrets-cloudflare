@@ -370,10 +370,10 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 		if isRateLimitedError(err) {
 			outcome = metricOutcomeRateLimited
 		}
-		// Nothing rolled; the WAL is stale. Best-effort cleanup (walRollback
-		// verifies and reaps it anyway if this delete fails).
-		_ = framework.DeleteWAL(ctx, req.Storage, walID)
-		return nil, fmt.Errorf("rolling parent token: %w", err)
+		// The non-idempotent PUT may have committed before the response failed.
+		// Keep the WAL so walRollback can verify whether the stored credential
+		// still authenticates and reap or preserve the entry accordingly.
+		return nil, fmt.Errorf("rolling parent token: outcome is unknown; recovery WAL retained for verification: %w", err)
 	}
 	if newValue == "" {
 		return nil, fmt.Errorf("cloudflare returned an empty value when rolling the parent token")

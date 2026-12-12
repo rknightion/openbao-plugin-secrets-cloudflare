@@ -98,9 +98,11 @@ path "cloudflare/creds/dns-editor" {
 
 ### 2. Token Quota Exhaustion by `creds` Holders
 
-Cloudflare enforces a **500-token** quota per account (and a **50-token** quota per user). Probe 9 demonstrates that expired tokens remain in Cloudflare's token list with `status` still reported as `active` and continue counting toward `total_count` (both with and without `include_expired`) until explicitly deleted. A consumer with `creds/<role>` access could therefore exhaust the account's token quota and deny service to all applications in that account.
+Cloudflare enforces a **500-token** quota per account (and a **50-token** quota per user). Probe 9 demonstrates that expired tokens remain in Cloudflare's token list with `status` still reported as `active` and continue counting toward `total_count` (both with and without `include_expired`) until explicitly deleted.
 
-**Mitigations:**
+Before every token creation, the plugin reads that shared `total_count` with expired tokens included. It serializes the count and create operations within the mount and refuses the mint once 90% of the account or user allocation is occupied. A credential consumer therefore cannot consume the reserved 10% headroom through repeated or concurrent requests to its role. Successful lease revocation and tidy delete tokens from Cloudflare, so the next admission check observes the released capacity.
+
+**Defense in depth:**
 
 - **Enforce an OpenBao rate-limit quota** on the `creds/` prefix:
 
