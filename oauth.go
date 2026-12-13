@@ -283,7 +283,8 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 	// A rotated refresh token is persisted before the access token is used for
 	// anything: once the old one is spent, the new one is the only way to keep
 	// the grant.
-	if tr.RefreshToken != "" && tr.RefreshToken != grant.RefreshToken {
+	rotated := tr.RefreshToken != "" && tr.RefreshToken != grant.RefreshToken
+	if rotated {
 		if err := putOAuthGrant(ctx, s, &oauthGrant{RefreshToken: tr.RefreshToken}); err != nil {
 			b.Logger().Error("cloudflare rotated the oauth refresh token but the new one could not be persisted; "+
 				"if the next refresh fails, write to config/oauth/start and approve the consent again", "error", err)
@@ -292,6 +293,7 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 	}
 
 	b.cacheOAuthAccessLocked(tr, now)
+	b.Logger().Info("refreshed the oauth access token", "expires_in_seconds", tr.ExpiresIn, "refresh_token_rotated", rotated)
 	return tr.AccessToken, nil
 }
 
