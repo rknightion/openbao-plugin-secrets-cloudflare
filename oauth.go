@@ -230,6 +230,11 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 		return b.oauthAccess, nil
 	}
 
+	// A caller that gave up while waiting for the mutex starts nothing.
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%w: %w", errOAuthUnavailable, err)
+	}
+
 	// From here the work must finish even if the caller goes away: Cloudflare
 	// may rotate the refresh token on receipt, and abandoning the response or
 	// the write below would lose the grant.

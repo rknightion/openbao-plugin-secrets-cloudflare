@@ -106,7 +106,7 @@ At least one context (`cloudflare_account_id` + `cloudflare_api_token`, and/or `
 A parent API token that can create tokens can create them with permissions it does not hold itself (see [Security Summary](#security-summary)). OAuth mode replaces that parent token for the `account` context with an OAuth grant: the plugin creates tokens with a short-lived access token, and Cloudflare [documents](https://developers.cloudflare.com/changelog/post/2026-10-01-account-api-token-provisioning/) that tokens created this way are limited to the scopes approved at consent. The `user` context is unchanged and can be configured next to it.
 
 1. Create an OAuth client in the Cloudflare dashboard (**Manage Account** > **OAuth clients**) with response type `code`, the grant types authorization code and refresh token, the token endpoint authentication method `client_secret_post`, and the redirect URI of this mount's callback, for example `https://openbao.example.com/v1/cloudflare/config/oauth/callback`. Give it the scope that allows creating account API tokens plus one scope for each permission the mount may hand out.
-2. Write the client to the config, in place of `cloudflare_api_token`:
+2. Write the client to the config, in place of `cloudflare_api_token`. A mount that already has a parent token must clear it in the same write, with `cloudflare_api_token=""`:
 
    ```sh
    bao write cloudflare/config \

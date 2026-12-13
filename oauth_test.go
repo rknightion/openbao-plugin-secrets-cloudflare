@@ -772,6 +772,39 @@ func TestOAuthTransientFailureKeepsAUsableAccessToken(t *testing.T) {
 	mustCreds(t, ctx, b, storage, "r")
 }
 
+// TestOAuthAbandonedCallerStartsNoRefresh: a caller that went away while
+// waiting its turn must not start a refresh, which could hold the grant for a
+// whole token endpoint timeout.
+func TestOAuthAbandonedCallerStartsNoRefresh(t *testing.T) {
+	oauth := newFakeOAuthServer(t)
+	api := newOAuthMintAPI(t)
+	b, storage, clk := newOAuthTestBackend(t, api.srv.URL, oauth)
+	authorizeOAuth(t, b, storage)
+	writeOAuthTestRole(t, b, storage)
+	clk.Advance(2 * time.Hour)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	b.oauthMu.Lock() // stand in for a refresh already in flight
+	go func() {
+		defer close(done)
+		_, _ = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+		})
+	}()
+	time.Sleep(100 * time.Millisecond) // let the mint queue on the mutex
+	cancel()
+	b.oauthMu.Unlock()
+	<-done
+
+	if n := len(oauth.requests("refresh_token")); n != 0 {
+		t.Fatalf("refreshes for an abandoned request = %d, want 0", n)
+	}
+}
+
 func TestOAuthRefreshFailures(t *testing.T) {
 	setup := func(t *testing.T) (*fakeOAuthServer, *oauthMintAPI, *cloudflareBackend, logical.Storage) {
 		oauth := newFakeOAuthServer(t)
