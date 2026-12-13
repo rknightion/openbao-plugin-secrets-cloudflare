@@ -105,7 +105,22 @@ At least one context (`cloudflare_account_id` + `cloudflare_api_token`, and/or `
 
 A parent API token that can create tokens can create them with permissions it does not hold itself (see [Security Summary](#security-summary)). OAuth mode replaces that parent token for the `account` context with an OAuth grant: the plugin creates tokens with a short-lived access token, and Cloudflare [documents](https://developers.cloudflare.com/changelog/post/2026-10-01-account-api-token-provisioning/) that tokens created this way are limited to the scopes approved at consent. The `user` context is unchanged and can be configured next to it.
 
-1. Create an OAuth client in the Cloudflare dashboard (**Manage Account** > **OAuth clients**) with response type `code`, the grant types authorization code and refresh token, the token endpoint authentication method `client_secret_post`, and the redirect URI of this mount's callback, for example `https://openbao.example.com/v1/cloudflare/config/oauth/callback`. Give it the scope that allows creating account API tokens plus one scope for each permission the mount may hand out.
+1. Create an OAuth client in the Cloudflare dashboard (**Manage Account** > **OAuth clients**) with response type `code`, the grant types authorization code and refresh token, the token endpoint authentication method `client_secret_post`, and the redirect URI of this mount's callback, for example `https://openbao.example.com/v1/cloudflare/config/oauth/callback`. Give it the scope that allows creating account API tokens plus one scope for each permission the mount may hand out. The scopes are the ceiling of every token the mount can mint.
+
+   The client can also be created through the API, with a token that holds `OAuth Clients Write`. `GET /client/v4/oauth/scopes` lists the scope IDs. The client secret is returned once, in this response:
+
+   ```sh
+   curl -X POST "https://api.cloudflare.com/client/v4/accounts/<account-id>/oauth_clients" \
+       -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+       -d '{
+         "client_name": "OpenBao token broker",
+         "grant_types": ["authorization_code", "refresh_token"],
+         "response_types": ["code"],
+         "token_endpoint_auth_method": "client_secret_post",
+         "redirect_uris": ["https://openbao.example.com/v1/cloudflare/config/oauth/callback"],
+         "scopes": ["account-api-tokens.write", "workers-r2-bucket-item.write"]
+       }'
+   ```
 2. Write the client to the config, in place of `cloudflare_api_token`. A mount that already has a parent token must clear it in the same write, with `cloudflare_api_token=""`:
 
    ```sh
@@ -122,6 +137,8 @@ A parent API token that can create tokens can create them with permissions it do
    ```sh
    bao write -f cloudflare/config/oauth/start
    ```
+
+   > **Warning:** the consent page lists `Account API Tokens Write` under **Sensitive scopes** with its switch turned off. Turn it on before you select **Authorize**. Left off, the grant lacks the one scope the plugin needs to create tokens.
 
    Open the returned `auth_url` (valid for `expires_in` seconds, for one use). Treat it as a secret until it is used: whoever opens it first can complete or spoil the authorization. After the consent page Cloudflare redirects the browser to `config/oauth/callback`, which answers `Authorization complete.` in plain text. `bao read cloudflare/config` then reports `oauth_authorized` as `true`.
 
