@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.3...v0.1.4) (2026-12-13)
+
+
+### Features
+
+* log each successful oauth refresh ([#70](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/70)) ([47317be](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/47317be23e7d2139e21ed80b751073c4e0b5970a))
+
 ## [0.1.3](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.2...v0.1.3) (2026-12-13)
 
 
