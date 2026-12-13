@@ -118,7 +118,7 @@ func (b *cloudflareBackend) pathTidyUpdate(ctx context.Context, req *logical.Req
 		return nil, logical.CodedError(http.StatusConflict, "a tidy pass is already running")
 	}
 
-	cfg, targets, err := b.snapshotTidyTargets(ctx, req.Storage)
+	cfg, targets, err := b.snapshotTidyTargets(ctx, req.Storage, false)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +191,7 @@ func (b *cloudflareBackend) periodicFunc(ctx context.Context, req *logical.Reque
 		return nil
 	}
 
-	cfg, targets, err := b.snapshotTidyTargets(ctx, req.Storage)
+	cfg, targets, err := b.snapshotTidyTargets(ctx, req.Storage, true)
 	if err != nil {
 		return err
 	}
@@ -245,7 +245,20 @@ func (b *cloudflareBackend) clean(ctx context.Context) {
 //  2. Distinct account_ids from account-context roles, sorted lexicographically
 //     (when account parent token is set)
 //  3. User context once (when user parent token is set)
-func (b *cloudflareBackend) snapshotTidyTargets(ctx context.Context, s logical.Storage) (*cloudflareConfig, []tidyTarget, error) {
+//
+// In OAuth mode the account parent token is the access token of the grant.
+// With no usable grant the pass has no account targets, and the same goes for
+// a failed refresh when there is a user context to tidy. periodic says the
+// snapshot is for the scheduled pass, which disable_periodic_tidy turns off.
+func (b *cloudflareBackend) snapshotTidyTargets(ctx context.Context, s logical.Storage, periodic bool) (*cloudflareConfig, []tidyTarget, error) {
+	// A refresh talks to the token endpoint, which must not happen under
+	// b.lock, so the access token is resolved before the lock is taken. It is
+	// asked to outlive a whole pass.
+	oauthToken, err := b.tidyOAuthToken(ctx, s, periodic)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	b.lock.RLock()
 	defer b.lock.RUnlock()
 
@@ -259,11 +272,15 @@ func (b *cloudflareBackend) snapshotTidyTargets(ctx context.Context, s logical.S
 
 	var targets []tidyTarget
 
-	if cfg.APIToken != "" {
+	accountToken := cfg.APIToken
+	if cfg.oauthEnabled() {
+		accountToken = oauthToken
+	}
+	if accountToken != "" {
 		if cfg.AccountID != "" {
 			targets = append(targets, tidyTarget{
 				scope:       tokenScope{Type: tokenTypeAccount, AccountID: cfg.AccountID},
-				parentToken: cfg.APIToken,
+				parentToken: accountToken,
 			})
 		}
 
@@ -301,7 +318,7 @@ func (b *cloudflareBackend) snapshotTidyTargets(ctx context.Context, s logical.S
 		for _, acctID := range extraAccounts {
 			targets = append(targets, tidyTarget{
 				scope:       tokenScope{Type: tokenTypeAccount, AccountID: acctID},
-				parentToken: cfg.APIToken,
+				parentToken: accountToken,
 			})
 		}
 	}
@@ -314,6 +331,31 @@ func (b *cloudflareBackend) snapshotTidyTargets(ctx context.Context, s logical.S
 	}
 
 	return cfg, targets, nil
+}
+
+// tidyOAuthToken returns the access token a tidy pass uses for account
+// targets, or "" when the account context is not in OAuth mode or has no
+// usable grant. A failure that a retry may fix is returned as an error. For a
+// scheduled pass that is disabled it returns "" without touching the grant:
+// the scheduler asks about once a minute, and no pass will follow.
+func (b *cloudflareBackend) tidyOAuthToken(ctx context.Context, s logical.Storage, periodic bool) (string, error) {
+	cfg, err := getConfig(ctx, s)
+	if err != nil {
+		return "", err
+	}
+	if cfg == nil || !cfg.oauthEnabled() || (periodic && cfg.DisablePeriodicTidy) {
+		return "", nil
+	}
+	token, err := b.oauthAccessToken(ctx, s, cfg, tidyPassTimeout)
+	if errors.Is(err, errOAuthNotAuthorized) {
+		return "", nil
+	}
+	if err != nil && cfg.UserAPIToken != "" {
+		// The user context does not depend on the grant, so its tidy goes on.
+		b.Logger().Warn("tidy is skipping the account context: no access token", "error", err)
+		return "", nil
+	}
+	return token, err
 }
 
 func (b *cloudflareBackend) runTidyPass(ctx context.Context, cancel context.CancelFunc, passStart time.Time, targets []tidyTarget, done chan struct{}) {
