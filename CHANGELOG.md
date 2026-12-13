@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.3](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.2...v0.1.3) (2026-12-13)
+
+
+### Features
+
+* add OAuth credential mode for the account context ([#66](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/66)) ([7515008](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/75150084ea8803d86142d3f885de25a12de01d0c))
+
+
+### Bug Fixes
+
+* start no oauth refresh for an abandoned request ([#68](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/68)) ([cf37c2c](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/cf37c2cb655d4a1af1e27d2401927865328df041))
+
 ## [0.1.2](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.1...v0.1.2) (2026-12-12)
 
 
