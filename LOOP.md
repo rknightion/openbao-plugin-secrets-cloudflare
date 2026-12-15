@@ -19,7 +19,6 @@ issue, pull request, or document. Run `just` with stdin from `/dev/null`.
   `in-progress`, `blocked`, `blocked-upstream`, `needs-owner`), except Renovate's dependency
   dashboard.
 - Never queue `needs-owner`, `needs-triage`, or Renovate's dependency dashboard.
-- Only the root creates, labels, comments on, and closes issues via `gh`.
 
 ## Credentials
 
