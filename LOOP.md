@@ -11,6 +11,15 @@ Public repository and credential broker: never include real Cloudflare account I
 IDs, API tokens, email addresses, private hostnames, or non-RFC-5737/3849 IP addresses in any
 issue, pull request, or document. Run `just` with stdin from `/dev/null`.
 
+## Focused red proof
+
+Dispatch the pushed comparator and fix SHAs in parallel with the same selector. Check that the
+selected test fails as expected on the comparator and passes on the fix. Required PR checks still apply.
+
+```sh
+gh workflow run red-proof.yml --repo rknightion/openbao-plugin-secrets-cloudflare -f ref="$sha" -f package=./cmd/openbao-plugin-secrets-cloudflare -f run_pattern='^TestBuildMetadataAndVersion$'
+```
+
 ## Queue
 
 - The queue is open issues labelled `ready`. List it with:
