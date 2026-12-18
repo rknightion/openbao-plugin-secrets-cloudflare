@@ -24,7 +24,7 @@ func TestBuildMetadataAndVersion(t *testing.T) {
 	version = "1.2.3"
 	commit = "deadbeef"
 
-	if got, want := versionString(), "openbao-plugin-secrets-cloudflare 1.2.3 (commit deadbeef)"; got != want {
+	if got, want := versionString(), "openbao-plugin-secrets-cloudflare 1.2.3-comparator (commit deadbeef)"; got != want {
 		t.Fatalf("versionString() = %q, want %q", got, want)
 	}
 
