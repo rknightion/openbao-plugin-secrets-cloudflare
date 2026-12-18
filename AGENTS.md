@@ -64,6 +64,9 @@ including test order and compatibility. For `review` or `code-review` use `pre-p
 
 ## Test idiom
 
+- For authorised release work the root agent session can run `bao login -method=oidc -no-print`.
+  A browser sign-in may still need the operator. Use `bao server -dev -dev-no-store-token` for
+  local proofs so the dev root token cannot overwrite `~/.vault-token`. Keep server output private.
 - Unit tests use `logical.InmemStorage` via `newTestBackend(t)` and
   `newTestBackendWithAPI(t, apiBaseURL)` in `helpers_test.go`, passing a fresh
   `newPluginMetrics(prometheus.NewRegistry())` per backend so tests do not share global Prometheus
