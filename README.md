@@ -1,9 +1,12 @@
-# openbao-plugin-secrets-cloudflare
+# openbao-plugin-secrets-cloudflare - OpenBao secrets engine for Cloudflare API tokens and R2
 
 [![CI](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/actions/workflows/ci.yml/badge.svg)](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENCE.md)
+[![Release](https://img.shields.io/github/v/release/rknightion/openbao-plugin-secrets-cloudflare)](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/releases)
+[![GHCR](https://img.shields.io/badge/ghcr.io-OCI%20plugin-003f40?logo=docker&logoColor=white)](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/pkgs/container/openbao-plugin-secrets-cloudflare)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/rknightion/openbao-plugin-secrets-cloudflare/badge)](https://scorecard.dev/viewer/?uri=github.com/rknightion/openbao-plugin-secrets-cloudflare)
+[![Licence](https://img.shields.io/badge/licence-BSD--3--Clause-blue)](LICENCE.md)
 
-An [OpenBao](https://openbao.org) secrets engine that mints short-lived, permission-scoped Cloudflare API tokens (and optional derived R2 S3 credentials) on demand.
+An [OpenBao](https://openbao.org) secrets engine that mints dynamic, short-lived, permission-scoped Cloudflare API tokens and optional derived Cloudflare R2 S3 credentials on demand. Built directly on the OpenBao SDK (`github.com/openbao/openbao/sdk/v2`) for OpenBao 2.7.x and later - not HashiCorp Vault - with OAuth scope ceilings, automatic lease revocation, expired-token tidying, and multi-architecture OCI plugin packaging.
 
 > **Upstream attribution**: This project is a fork of [Believe-SA/vault-cloudflare-secret-engine](https://github.com/Believe-SA/vault-cloudflare-secret-engine), Copyright (c) 2026 Regis Despres, licensed under the [BSD 3-Clause License](LICENCE.md) and imported at `v1.3.1` (`42cf5ec`). See [NOTICE](NOTICE) for a summary of modifications in this fork. This fork is **not affiliated with or endorsed by** Believe-SA or Regis Despres.
 
@@ -17,13 +20,24 @@ Key capabilities:
 - Standby forwarding (`ForwardPerformanceStandby`), WAL-backed parent token rotation (`config/rotate-root`), and unauthenticated `info` / Prometheus `metrics` endpoints
 - Optional OAuth credential mode for the `account` context, where an OAuth grant replaces the parent API token
 
+## How it works
+
+```mermaid
+flowchart LR
+    Client["Workload or operator"] -->|"read cloudflare/creds/role"| OpenBao["OpenBao server (2.7.x+)"]
+    OpenBao <-->|"plugin.ServeMultiplex"| Plugin["openbao-plugin-secrets-cloudflare"]
+    Plugin -->|"Mint, revoke and tidy (parent token or OAuth)"| CF["Cloudflare v4 API"]
+    Plugin -.->|"Optional derivation"| R2["Cloudflare R2 S3 credentials"]
+    OpenBao -->|"Leased token + expires_on backstop"| Client
+```
+
 ## Install
 
 **Supported OpenBao versions:** OpenBao **2.7.x and later** (2.5 and 2.6 are untested).
 
 The plugin is built against `github.com/openbao/openbao/sdk/v2` and serves over `plugin.ServeMultiplex`. Releases publish multi-architecture (`linux/amd64`, `linux/arm64`) scratch OCI images at `ghcr.io/rknightion/openbao-plugin-secrets-cloudflare` as well as standalone binaries and `checksums.txt` on GitHub Releases.
 
-### Declarative OCI Install (Recommended)
+### Declarative OCI install (recommended)
 
 For OpenBao 2.7.x and later, configure declarative plugin download and registration in your OpenBao server configuration (`openbao.hcl`):
 
@@ -33,8 +47,8 @@ plugin_auto_download = true
 plugin_auto_register = true
 
 plugin "secret" "openbao-plugin-secrets-cloudflare" {
-  image       = "ghcr.io/rknightion/openbao-plugin-secrets-cloudflare:v0.1.0@sha256:<image-digest>"
-  version     = "v0.1.0"
+  image       = "ghcr.io/rknightion/openbao-plugin-secrets-cloudflare:v0.1.4@sha256:<image-digest>"
+  version     = "v0.1.4"
   binary_name = "openbao-plugin-secrets-cloudflare"
   sha256sum   = "<binary sha256 from release checksums.txt>"
 }
@@ -50,7 +64,7 @@ Once OpenBao starts, enable the secrets engine:
 bao secrets enable -path=cloudflare openbao-plugin-secrets-cloudflare
 ```
 
-### Manual Binary Install
+### Manual binary install
 
 1. Download the release binary matching your host (for example `openbao-plugin-secrets-cloudflare_linux_amd64`) and `checksums.txt` from the GitHub release.
 2. Verify the checksum and install the binary into OpenBao's `plugin_directory`:
@@ -101,7 +115,7 @@ At least one context (`cloudflare_account_id` + `cloudflare_api_token`, and/or `
 - **Seal wrapping and redaction**: `config` is stored in seal-wrapped storage (`SealWrapStorage`), and reading `cloudflare/config` returns `***redacted***` for configured parent tokens (or `""` if unset) without disclosing token length or bytes.
 - **Strict field validation (breaking change from upstream)**: All write and update endpoints reject unknown request parameters with **HTTP 400** (`unknown field: ...`) rather than silently ignoring them with a warning.
 
-### OAuth Credential Mode (Account Context)
+### OAuth credential mode (account context)
 
 A parent API token that can create tokens can create them with permissions it does not hold itself (see [Security Summary](#security-summary)). OAuth mode replaces that parent token for the `account` context with an OAuth grant: the plugin creates tokens with a short-lived access token, and Cloudflare [documents](https://developers.cloudflare.com/changelog/post/2026-10-01-account-api-token-provisioning/) that tokens created this way are limited to the scopes approved at consent. The `user` context is unchanged and can be configured next to it.
 
@@ -241,7 +255,7 @@ token_name         obao-dns-editor-1733497200-a1b2c3d4
 - **Lease lifecycle and backstop**: Each minted token is leased by OpenBao. Renewals (`bao lease renew <lease_id>`) stay capped by the effective `ttl` and `max_ttl` recorded at mint time. When the lease expires or is revoked (`bao lease revoke <lease_id>`), OpenBao deletes the token from Cloudflare (treating HTTP 404 as already revoked so leases never wedge). Cloudflare `expires_on` is set to `now + effective_max_ttl + 5m` as a backstop if OpenBao never revokes.
 - **Shared quota headroom**: Before each mint, the plugin reads Cloudflare's shared token count, including expired tokens, and refuses creation once 90% of the account or user allocation is occupied. The check and create are serialized within the mount so concurrent credential requests cannot race through the remaining budget. Revocation and tidy make capacity available to later requests by deleting tokens from Cloudflare.
 
-## R2 S3 Credentials
+## R2 S3 credentials
 
 Set `r2_s3_credentials=true` on a role whose `policies` grant R2 permissions to receive S3-compatible credentials alongside the API token:
 
@@ -257,7 +271,7 @@ The response includes:
 
 Because this keypair is derived directly from the API token using Cloudflare's documented R2 S3 scheme, revoking the OpenBao lease deletes the Cloudflare token and immediately invalidates the R2 credentials, while renewing the lease keeps the same keypair valid.
 
-## Parent Token Rotation (`config/rotate-root`)
+## Parent token rotation (`config/rotate-root`)
 
 Rotate the configured parent token's value in place so OpenBao owns the live secret:
 
@@ -271,7 +285,7 @@ In [OAuth mode](#oauth-credential-mode-account-context) the `account` context ha
 
 **WAL-backed recovery**: Before calling Cloudflare, the plugin writes a `rotate-root` write-ahead log (WAL) entry (`WALRollbackMinAge = 5m`), aborting before any mutation if storage is not writable. If OpenBao crashes after Cloudflare rolls the value and before storage persists it, `walRollback` checks whether the stored credential still authenticates; on HTTP 401 it retains the WAL entry and logs a `CRITICAL` error with recovery steps (mint a fresh top-level parent token in the Cloudflare dashboard and write it to `cloudflare/config`) on every rollback pass until resolved.
 
-## Tidy (`tidy`, `tidy/status`, Periodic Tidy)
+## Tidy (`tidy`, `tidy/status`, periodic tidy)
 
 Cloudflare enforces a **500-token** quota per account (and a **50-token** quota per user). Expired Cloudflare tokens remain in Cloudflare's token list and continue counting toward that quota until explicitly deleted. If an OpenBao lease is lost (for example after an ungraceful shutdown or after `config` deletion prior to mount disable), the token's `expires_on` backstop expires on Cloudflare, but the expired token stays listed until tidied.
 
@@ -331,7 +345,7 @@ Because the plugin serves multiplexed (`plugin.ServeMultiplex`), metrics are hel
 
 The only other unauthenticated path is `config/oauth/callback`, the browser redirect target of [OAuth mode](#oauth-credential-mode-account-context). It is not an observability endpoint and returns no data.
 
-## Security Summary
+## Security summary
 
 Cloudflare allows a parent token with `Account API Tokens Write` to mint child tokens with permissions the parent itself does not hold, and expired tokens continue counting toward the 500-token account quota until deleted. Consequently, `role/*` writers hold near-account-root authority and should be isolated with OpenBao ACLs and rate-limit quotas. [OAuth mode](#oauth-credential-mode-account-context) narrows that authority to the scopes of an OAuth grant, at the cost of a third unauthenticated path (`config/oauth/callback`) and a credential that only a person can restore. See [docs/security.md](docs/security.md) for the full threat model, live Cloudflare API probe results, example ACL policies, and quota configuration.
 
