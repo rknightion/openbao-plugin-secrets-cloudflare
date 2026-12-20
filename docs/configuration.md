@@ -1,0 +1,106 @@
+---
+description: Configure the Cloudflare secrets engine mount - parent API tokens, lease defaults, tidy switch, config reads and in-place parent token rotation.
+---
+
+# Configuration
+
+This page covers the `config` path, which holds the parent credentials and lease defaults for a mount, and `config/rotate-root`, which rolls a parent token in place. To use an OAuth grant instead of a parent API token for the `account` context, see [OAuth mode](oauth-mode.md).
+
+A mount can hold credentials for the `account` context, the `user` context, or both. A role's `token_type` selects which one it uses.
+
+## Write the configuration
+
+```sh
+bao write cloudflare/config \
+    cloudflare_account_id="<account-id>" \
+    cloudflare_api_token="<account-parent-token>" \
+    cloudflare_user_api_token="<user-parent-token>" \
+    ttl="1h" \
+    max_ttl="24h"
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cloudflare_account_id` | string | `""` | 32-character lowercase hex Cloudflare account ID. Required together with `cloudflare_api_token`, or with the `oauth_*` fields in [OAuth mode](oauth-mode.md). |
+| `cloudflare_api_token` | string | `""` | Parent API token for `token_type=account` roles. It needs `Account · API Tokens · Edit`. |
+| `cloudflare_user_api_token` | string | `""` | Parent API token for `token_type=user` roles. It needs `User · API Tokens · Edit`. |
+| `ttl` | duration | `1h` | Default lease TTL for minted tokens. It must not exceed `max_ttl`. |
+| `max_ttl` | duration | `24h` | Maximum lease TTL for minted tokens. It also sets the Cloudflare `expires_on` backstop (`max_ttl` plus 5 minutes). |
+| `disable_periodic_tidy` | bool | `false` | Turns off the hourly background tidy pass. Writes to `tidy` still run. See [Token tidying](tidy.md). |
+
+Durations accept a number of seconds or a string such as `30m`. The `oauth_*` fields are described in [OAuth mode](oauth-mode.md).
+
+The write is rejected unless the mount ends up with at least one usable context:
+
+- Account context: `cloudflare_account_id` together with `cloudflare_api_token`, or with the OAuth fields. Setting only one of the account ID and the API token fails with `account credentials require both cloudflare_account_id and cloudflare_api_token`.
+- User context: `cloudflare_user_api_token`.
+
+Other rules:
+
+- `cloudflare_account_id` must be 32 lowercase hex characters, or the write fails with `account_id must be a 32-character hex Cloudflare account ID`.
+- `ttl` greater than `max_ttl` fails with `ttl cannot exceed max_ttl`.
+- `ttl` and `max_ttl` take their defaults only when the config is first created. A later write changes only the fields you send.
+
+### Unknown fields
+
+Every write endpoint rejects request parameters that are not in its schema with HTTP 400 and the message `unknown field: <name>` (`unknown fields: <a>, <b>` for several). The plugin does not ignore them with a warning. This applies to `config`, `config/rotate-root`, `config/oauth/start`, `role/<name>`, `creds/<name>` and `tidy`. If you move from the upstream project, requests that carry parameters it ignored now fail.
+
+## Read the configuration
+
+```sh
+bao read cloudflare/config
+```
+
+```json
+{
+  "cloudflare_account_id": "<account-id>",
+  "cloudflare_api_token": "***redacted***",
+  "cloudflare_user_api_token": "",
+  "ttl": 3600,
+  "max_ttl": 86400,
+  "disable_periodic_tidy": false,
+  "oauth_client_id": "",
+  "oauth_client_secret": "",
+  "oauth_redirect_uri": "",
+  "oauth_scopes": [],
+  "oauth_authorized": false
+}
+```
+
+A configured token or client secret reads back as `***redacted***`, with no hint of its length or content. An unset one reads back as an empty string. `ttl` and `max_ttl` read back as seconds. The configuration is stored in seal-wrapped storage.
+
+## Delete the configuration
+
+```sh
+bao delete cloudflare/config
+```
+
+This removes the configuration and any stored OAuth grant. The plugin does not revoke the grant at Cloudflare. Revoke it in the Cloudflare dashboard.
+
+!!! warning "Leases outstanding"
+    If you delete the configuration, or remove a context's credential, while leases are active, revoking those leases cannot delete their tokens at Cloudflare. OpenBao clears each lease, and the token stays until its `expires_on` backstop passes. A later tidy pass on a reconfigured mount deletes it. See [Credentials and leases](credentials.md#revocation).
+
+## Rotate a parent token
+
+`config/rotate-root` replaces the value of the configured parent token at Cloudflare and stores the new value, so OpenBao owns the live secret:
+
+```sh
+bao write -f cloudflare/config/rotate-root token_type=account
+```
+
+`token_type` is `account` (the default) or `user`. `user` rotates `cloudflare_user_api_token`. The response carries `rotated`, `token_id` and `token_type`. It never carries the new value.
+
+Before it rotates, the plugin looks up the token's own ID, then writes a recovery entry to storage. If storage is not writable, the rotation stops before the old value is invalidated.
+
+Only a top-level parent token that holds `API Tokens · Write` can roll its own value. Cloudflare does not let a token created through the API hold token-management permissions, so a parent token created that way cannot be rotated this way. See [Security](security.md).
+
+In OAuth mode the `account` context has no parent token, so `token_type=account` fails with `rotate-root is not supported with an oauth grant; write to config/oauth/start to replace the grant`. The `user` context can still be rotated.
+
+### Recovering from an interrupted rotation
+
+If OpenBao stops after Cloudflare has rolled the value and before storage holds the new one, the stored token no longer works and Cloudflare does not show the new value again. The recovery entry lets the plugin detect this. Once the entry is at least five minutes old, and on every later rollback pass, the plugin checks whether the stored token still authenticates:
+
+- If it does, the rotation either completed or never reached Cloudflare, and the entry is removed.
+- If Cloudflare answers HTTP 401, the plugin keeps the entry and logs a `CRITICAL` error on every pass until you fix it.
+
+To fix it, create a new top-level parent token in the Cloudflare dashboard and write it to `cloudflare/config`. If the roll call itself fails with an unknown outcome, the error says so and the entry is kept for the same check.
