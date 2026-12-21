@@ -42,7 +42,7 @@ The plugin names a token `obao-<role>-<unix-time>-<8 hex>`. The role is cut to 6
 
 ## Lease times
 
-The lease TTL and maximum TTL come from the role when it sets them, and from the config otherwise. If the TTL is longer than the maximum, it is cut to the maximum.
+The lease TTL and maximum TTL come from the role when it sets them, and from the config otherwise. The maximum TTL is then cut to the mount's maximum lease TTL, and if the TTL is longer than the maximum, it is cut to the maximum.
 
 The token is created at Cloudflare with an `expires_on` of the mint time plus the maximum TTL plus 5 minutes. It is a backstop: if OpenBao never revokes the token, Cloudflare still stops accepting it.
 

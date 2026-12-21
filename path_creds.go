@@ -121,6 +121,11 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 	if role.MaxTTL > 0 {
 		maxTTL = role.MaxTTL
 	}
+	// OpenBao ends the lease at the mount maximum, so the Cloudflare expiry
+	// below must be computed from no more than that.
+	if mountMax := b.System().MaxLeaseTTL(); mountMax > 0 && mountMax < maxTTL {
+		maxTTL = mountMax
+	}
 	if maxTTL > 0 && ttl > maxTTL {
 		ttl = maxTTL
 	}
