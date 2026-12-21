@@ -50,8 +50,8 @@ plugin_auto_download = true
 plugin_auto_register = true
 
 plugin "secret" "openbao-plugin-secrets-cloudflare" {
-  image       = "ghcr.io/rknightion/openbao-plugin-secrets-cloudflare:v0.1.4@sha256:<image-digest>" # x-release-please-version
-  version     = "v0.1.4" # x-release-please-version
+  image       = "ghcr.io/rknightion/openbao-plugin-secrets-cloudflare:v0.1.5@sha256:<image-digest>" # x-release-please-version
+  version     = "v0.1.5" # x-release-please-version
   binary_name = "openbao-plugin-secrets-cloudflare"
   sha256sum   = "<binary sha256 from release checksums.txt>"
 }
