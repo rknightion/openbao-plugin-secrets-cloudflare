@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -890,6 +891,53 @@ func TestOAuthRefreshFailures(t *testing.T) {
 		}
 		if got := storedRefreshToken(t, storage); got != before {
 			t.Fatalf("stored refresh token = %q, want it kept as %q", got, before)
+		}
+	})
+}
+
+// TestOAuthTokenRequestErrorsOmitEndpoint verifies that a failed token request
+// reaches a credential caller as a retryable error without the endpoint's
+// address.
+func TestOAuthTokenRequestErrorsOmitEndpoint(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+
+	for _, tc := range []struct{ name, base string }{
+		{name: "unreachable", base: closed.URL},
+		{name: "invalid_url", base: closed.URL + "/%"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oauth := newFakeOAuthServer(t)
+			api := newOAuthMintAPI(t)
+			b, storage, clk := newOAuthTestBackend(t, api.srv.URL, oauth)
+			authorizeOAuth(t, b, storage)
+			writeOAuthTestRole(t, b, storage)
+			clk.Advance(2 * time.Hour)
+			b.oauthBaseURL = tc.base
+
+			_, err := b.HandleRequest(context.Background(), &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/r",
+				Storage:   storage,
+			})
+			if !errors.Is(err, errOAuthUnavailable) {
+				t.Fatalf("error = %v, want errOAuthUnavailable", err)
+			}
+			for _, part := range []string{strings.TrimPrefix(closed.URL, "http://"), "/oauth2/token"} {
+				if strings.Contains(err.Error(), part) {
+					t.Errorf("error %q contains %q", err, part)
+				}
+			}
+		})
+	}
+
+	t.Run("cancellation_is_kept", func(t *testing.T) {
+		b, _ := newTestBackendWithAPI(t, "")
+		b.oauthBaseURL = closed.URL
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := b.oauthTokenRequest(ctx, url.Values{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
 		}
 	})
 }
