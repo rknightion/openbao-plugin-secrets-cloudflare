@@ -152,10 +152,15 @@ func oauthScopeParam(scopes []string) string {
 	return strings.Join(out, " ")
 }
 
+// oauthRequestOperation names the token request in errors.
+const oauthRequestOperation = "oauth token request"
+
 // oauthTokenRequest posts one grant request to the token endpoint. It does not
 // retry: a refresh may rotate the refresh token, so a repeated request could
 // present a token the first attempt already invalidated. The response body is
-// never echoed into an error, because it can hold tokens.
+// never echoed into an error, because it can hold tokens. A request that fails
+// before a usable response is reported like any other Cloudflare client error,
+// without the endpoint address.
 func (b *cloudflareBackend) oauthTokenRequest(ctx context.Context, form url.Values) (*oauthTokenResponse, error) {
 	base := b.oauthBaseURL
 	if base == "" {
@@ -164,7 +169,7 @@ func (b *cloudflareBackend) oauthTokenRequest(ctx context.Context, form url.Valu
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/oauth2/token", strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, err
+		return nil, newCFError(oauthRequestOperation, 0, 0, err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -177,13 +182,13 @@ func (b *cloudflareBackend) oauthTokenRequest(ctx context.Context, form url.Valu
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, newCFError(oauthRequestOperation, 0, 0, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, err
+		return nil, newCFError(oauthRequestOperation, 0, 0, err)
 	}
 
 	var tr oauthTokenResponse
