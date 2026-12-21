@@ -166,7 +166,7 @@ When a role sets `r2_s3_credentials=true`, `r2_access_key_id` equals `token_id` 
 
 ### 7. Environment variables that redirect the plugin
 
-The plugin reads `CLOUDFLARE_API_BASE_URL` from the plugin process environment to allow integration tests to point the compiled binary at a local mock server. No API path on the engine can read or set this URL. Only `sys/plugins/catalog` administrators (who already control the plugin binary and `env` configuration) or the OpenBao host operator can set it, giving it the same trust level as the plugin binary itself.
+The plugin reads `CLOUDFLARE_API_BASE_URL` from the plugin process environment to allow integration tests to point the compiled binary at a local mock server. No API path on the engine can read or set this URL. Only `sys/plugins/catalog` administrators (who already control the plugin binary and `env` configuration) or the OpenBao host operator can set it, giving it the same trust level as the plugin binary itself. The plugin does not follow HTTP redirects from the API, so the URL has to answer requests directly.
 
 `CLOUDFLARE_OAUTH_BASE_URL` is read the same way and sits behind the same boundary. It replaces the root of Cloudflare's authorization and token endpoints, to which the plugin sends the OAuth client secret, authorization codes and refresh tokens.
 

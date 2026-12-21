@@ -93,9 +93,13 @@ type cloudflareClient struct {
 
 func newCloudflareClient(apiToken string) *cloudflareClient {
 	return &cloudflareClient{
-		apiToken:     apiToken,
-		baseURL:      cloudflareAPIBase,
-		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		apiToken: apiToken,
+		baseURL:  cloudflareAPIBase,
+		httpClient: &http.Client{
+			Timeout: 30 * time.Second,
+			// The API does not document redirects, so one is a failed request.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 		retryBackoff: defaultRetryBackoff,
 	}
 }
