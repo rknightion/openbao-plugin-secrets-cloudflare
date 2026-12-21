@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.4...v0.1.5) (2026-12-21)
+
+
+### Bug Fixes
+
+* honour the mount maximum lease TTL and tidy API request errors ([#110](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/110)) ([869cbba](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/869cbba21c6fde0304b297f7a853f63ae37ffe39))
+
 ## [0.1.4](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.3...v0.1.4) (2026-12-13)
 
 
