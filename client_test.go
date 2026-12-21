@@ -466,3 +466,42 @@ func TestListTokensQueryAndResultInfo(t *testing.T) {
 		t.Fatalf("unexpected result_info: %+v", info)
 	}
 }
+
+// TestDoDoesNotFollowRedirects verifies that a redirect answer is returned as a
+// failed request and that nothing is sent to the redirect's destination.
+func TestDoDoesNotFollowRedirects(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		status int
+	}{
+		{method: http.MethodGet, status: http.StatusMovedPermanently},
+		{method: http.MethodPost, status: http.StatusTemporaryRedirect},
+		{method: http.MethodDelete, status: http.StatusPermanentRedirect},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			var calls, followed int32
+			dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&followed, 1)
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":{}}`)
+			}))
+			defer dest.Close()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&calls, 1)
+				http.Redirect(w, r, dest.URL+"/x", tc.status)
+			}))
+			defer srv.Close()
+
+			err := newTestClient(srv).do(context.Background(), tc.method, "/x", nil, nil)
+			var apiErr *cfError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status {
+				t.Errorf("error = %v, want a cfError with status %d", err, tc.status)
+			}
+			if got := atomic.LoadInt32(&calls); got != 1 {
+				t.Errorf("attempts = %d, want 1", got)
+			}
+			if got := atomic.LoadInt32(&followed); got != 0 {
+				t.Errorf("requests to the redirect destination = %d, want 0", got)
+			}
+		})
+	}
+}
