@@ -569,3 +569,64 @@ func TestCredsOAuthMode(t *testing.T) {
 		}
 	})
 }
+
+// TestCredsLeaseBoundsFollowMountMaximum verifies that the mount's maximum
+// lease TTL caps the lease bounds and the Cloudflare expiry, and that a shorter
+// role maximum still applies.
+func TestCredsLeaseBoundsFollowMountMaximum(t *testing.T) {
+	const mountMax = 2 * time.Hour
+	for _, tc := range []struct {
+		name    string
+		roleMax string
+		want    time.Duration
+	}{
+		{name: "role_above_mount", roleMax: "48h", want: mountMax},
+		{name: "role_unset", roleMax: "0", want: mountMax},
+		{name: "role_below_mount", roleMax: "90m", want: 90 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var expiresOn atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					writeTokenCountEnvelope(w, 0)
+					return
+				}
+				var body createTokenRequest
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decoding create request: %v", err)
+				}
+				expiresOn.Store(body.ExpiresOn)
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-1","value":"val-1","name":"n"}}`)
+			}))
+			t.Cleanup(srv.Close)
+
+			sys := logical.TestSystemView()
+			sys.MaxLeaseTTLVal = mountMax
+			storage := &logical.InmemStorage{}
+			b := newCredsTestBackend(t, srv.URL, storage, sys)
+			now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+			b.now = func() time.Time { return now }
+			ctx := context.Background()
+			mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+				"cloudflare_account_id": testAccountID,
+				"cloudflare_api_token":  "test-parent-token",
+			})
+			mustWrite(t, ctx, b, storage, "role/r", map[string]interface{}{
+				"policies": oauthTestRolePolicies,
+				"ttl":      "0",
+				"max_ttl":  tc.roleMax,
+			})
+
+			resp := mustCreds(t, ctx, b, storage, "r")
+			if resp.Secret.MaxTTL != tc.want {
+				t.Errorf("lease max TTL = %s, want %s", resp.Secret.MaxTTL, tc.want)
+			}
+			if got := internalDuration(resp.Secret.InternalData["max_ttl_seconds"].(float64)); got != tc.want {
+				t.Errorf("recorded max TTL = %s, want %s", got, tc.want)
+			}
+			if got, want := expiresOn.Load(), now.Add(tc.want+expiryBackstopBuffer).Format(time.RFC3339); got != want {
+				t.Errorf("expires_on = %v, want %s", got, want)
+			}
+		})
+	}
+}
