@@ -1,5 +1,7 @@
 ---
 description: Replace the parent API token of the account context with a Cloudflare OAuth grant so minted tokens cannot exceed the scopes approved at consent.
+kind: guide
+reader: operator
 ---
 
 # OAuth mode

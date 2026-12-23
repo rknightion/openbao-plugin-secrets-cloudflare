@@ -1,5 +1,7 @@
 ---
 description: Install openbao-plugin-secrets-cloudflare from its OCI image or a release binary, register it in the OpenBao plugin catalogue and enable the secrets engine.
+kind: guide
+reader: operator
 ---
 
 # Installation

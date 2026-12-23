@@ -1,5 +1,7 @@
 ---
 description: Define roles that fix the Cloudflare token context, policies, client IP restrictions, R2 credential derivation and lease bounds for every token a role mints.
+kind: guide
+reader: operator
 ---
 
 # Roles

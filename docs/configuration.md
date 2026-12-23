@@ -1,5 +1,7 @@
 ---
 description: Configure the Cloudflare secrets engine mount - parent API tokens, lease defaults, tidy switch, config reads and in-place parent token rotation.
+kind: guide
+reader: operator
 ---
 
 # Configuration

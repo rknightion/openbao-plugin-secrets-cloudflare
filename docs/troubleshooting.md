@@ -1,5 +1,7 @@
 ---
 description: Errors you can see when configuring, minting, rotating, tidying or using OAuth mode with the Cloudflare secrets engine, with their causes and fixes.
+kind: guide
+reader: operator
 ---
 
 # Troubleshooting

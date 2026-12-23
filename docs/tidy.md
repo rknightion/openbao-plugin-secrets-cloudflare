@@ -1,5 +1,7 @@
 ---
 description: How the plugin deletes expired obao- tokens from Cloudflare, the periodic and manual tidy passes, which tokens are eligible, and how to read tidy status.
+kind: explanation
+reader: operator
 ---
 
 # Token tidying
