@@ -10,7 +10,7 @@ release binaries.
 ## Contributor rules (vended)
 
 Edit this block in `rknightion/.github`. Project instructions below take precedence, including
-local gates and landing exceptions. In a maintainer's run, follow `LOOP.md`.
+local gates and landing exceptions. In a maintainer's run, follow `LOOP.md` if there is one.
 
 - Work on a branch and open a pull request. Outside contributors use a fork. Only maintainers
   and authorised agents claim, label, land or close work. Use GitHub issues, queue label `ready`.
@@ -35,8 +35,12 @@ local gates and landing exceptions. In a maintainer's run, follow `LOOP.md`.
   after proving the change on a real caller.
 
 See [Contributing](CONTRIBUTING.md) for claims and review, and `.github/docs-style.md` for docs.
-Use only relevant skills in `.agents/skills/`. Apply `repo-conventions` over upstream advice,
-including test order and compatibility. For `review` or `code-review` use `pre-pr-review`.
+Read these in `.agents/skills/<name>/SKILL.md`, where present, before the work they cover:
+`repo-conventions` before any edit or review, `write-tests` before changing tests, `audit-tests`
+before judging tests, `diagnosing-bugs` before fixing a bug, `refactor-change` before a refactor or
+rename, `write-docs` before docs, `github-actions-security-review` before a workflow change,
+`commit-and-pr` before a commit or pull request. `repo-conventions` wins where they differ, including
+test order and compatibility. For `review` or `code-review` use `pre-pr-review`.
 <!-- END vended: rknightion/.github -->
 
 ## Engine layout
@@ -80,7 +84,7 @@ including test order and compatibility. For `review` or `code-review` use `pre-p
   `CLOUDFLARE_ROTATE_ROOT_DESTRUCTIVE`). `just lint` compiles both build tags with
   `go vet -tags "integration acceptance" ./...`.
 
-## Task interface (`just`)
+## Task interface
 
 - `just check` is the local and CI pull-request gate (`fmt-check`, `lint`, `verify-no-vault-sdk`,
   `audit`, `test`).
