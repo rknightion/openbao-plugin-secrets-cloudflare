@@ -1,5 +1,7 @@
 ---
 description: Threat model for the Cloudflare secrets engine - protected assets, actors, recorded Cloudflare behaviour, ACL examples, quota defence and the OAuth callback.
+kind: explanation
+reader: operator
 ---
 
 # Security model and threat analysis

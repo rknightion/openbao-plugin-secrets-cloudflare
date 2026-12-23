@@ -1,5 +1,7 @@
 ---
 description: Every path the Cloudflare secrets engine serves, with its operations, parameters and response keys, and which paths need no OpenBao token.
+kind: reference
+reader: operator
 ---
 
 # API paths

@@ -1,5 +1,7 @@
 ---
 description: Unauthenticated info and Prometheus metrics endpoints of the Cloudflare secrets engine, the metric families they expose and how to scrape them across OpenBao nodes.
+kind: reference
+reader: operator
 ---
 
 # Observability

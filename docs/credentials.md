@@ -1,5 +1,7 @@
 ---
 description: Mint leased Cloudflare API tokens and derived R2 S3 credentials from a role, understand lease times, renewal, revocation, naming and the token quota check.
+kind: guide
+reader: user
 ---
 
 # Credentials and leases
