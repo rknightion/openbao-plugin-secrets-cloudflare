@@ -11,7 +11,7 @@ The plugin is built on the OpenBao SDK (`github.com/openbao/openbao/sdk/v2`) and
 ## What the plugin does
 
 - Issues Cloudflare API tokens for the `account` context (service-tied) or the `user` context (owned by the person who owns the parent token). See [Roles](roles.md).
-- Passes each role's policies to Cloudflare as written: permission groups, resource scopes and optional client IP allow and deny lists.
+- Uses each role's policies to set permission groups and resource scopes, with optional client IP allow and deny lists. See [Roles](roles.md#policies).
 - Derives S3-compatible R2 credentials from a minted token when a role asks for them. See [Credentials and leases](credentials.md).
 - Deletes every minted token when its lease ends, and sets a Cloudflare-side `expires_on` so a token the plugin could not delete still expires.
 - Refuses to mint once 90% of the Cloudflare token quota is occupied, and deletes expired tokens it owns on a schedule. See [Token tidying](tidy.md).

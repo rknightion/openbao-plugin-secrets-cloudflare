@@ -9,7 +9,7 @@ reader: operator
 A role describes the token the plugin mints: its context, its Cloudflare policies, optional client IP restrictions, whether to derive R2 S3 credentials, and its lease bounds. This page covers the `role/<name>` path. To mint from a role, see [Credentials and leases](credentials.md).
 
 !!! warning "Role writers hold close to account-root authority"
-    The plugin sends a role's `policies` to Cloudflare as written. A parent API token that can create tokens can create them with permissions it does not hold itself, so anyone who can write roles can grant a token almost any permission in the account. Limit `role/*` write access with OpenBao policies. See [Security](security.md).
+    A parent API token that can create tokens can create them with permissions it does not hold itself, so anyone who can write roles can grant a token almost any permission in the account. Limit `role/*` write access with OpenBao policies. See [Security](security.md).
 
 ## Write a role
 
@@ -78,7 +78,7 @@ bao read cloudflare/permission-groups token_type="account" name="dns"
 bao read cloudflare/permission-groups token_type="user"
 ```
 
-The endpoint accepts `token_type` (`account`, the default, or `user`) and an optional `name` substring filter applied locally without regard to case. Each entry in `permission_groups` returns `id`, `name`, `scopes` and `is_selectable`. Copy the `id` values into your role `policies`. See [API paths](reference/api.md#permission-groups).
+The endpoint requires an OpenBao token with read access and a configured credential for the selected context. The `account` context uses the account ID in the config. The endpoint accepts `token_type` (`account`, the default, or `user`) and an optional `name` substring filter applied locally without regard to case. Each entry in `permission_groups` returns `id`, `name`, `scopes` and `is_selectable`, including groups that are not selectable. Copy the `id` values into your role `policies`. See [API paths](reference/api.md#permission-groups).
 
 These `resources` objects cover common scopes:
 
