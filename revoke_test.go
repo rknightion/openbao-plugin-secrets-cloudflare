@@ -153,6 +153,7 @@ func TestRevokeOAuthMode(t *testing.T) {
 			t.Fatalf("delete calls = %d, want 0", got)
 		}
 		assertMetricDeltas(t, before, snapshotPluginMetrics(t, b, storage), map[string]float64{
+			"openbao_cloudflare_oauth_refresh_total{outcome=invalid_grant}":                 1,
 			"openbao_cloudflare_revoke_total{outcome=skipped_no_config,token_type=account}": 1,
 		})
 	})
