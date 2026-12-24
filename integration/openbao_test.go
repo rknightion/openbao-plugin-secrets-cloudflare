@@ -865,15 +865,33 @@ func TestOpenBao(t *testing.T) {
 	})
 
 	t.Run("path help and openapi", func(t *testing.T) {
-		resp, err := client.Logical().ReadWithData("cloudflare/config", map[string][]string{"help": {"1"}})
+		resp, err := logical.ReadWithData("cloudflare/config", map[string][]string{"help": {"1"}})
 		fatalIf(t, err, "path-help")
 		help, _ := resp.Data["help"].(string)
 		if !strings.Contains(help, "Cloudflare") {
 			t.Fatalf("unexpected help output: %q", help)
 		}
 
-		r := client.NewRequest(http.MethodGet, "/v1/sys/internal/specs/openapi")
-		raw, err := client.RawRequestWithContext(ctx, r) //nolint:staticcheck
+		rootResp, err := logical.ReadWithData("cloudflare/", map[string][]string{"help": {"1"}})
+		fatalIf(t, err, "root-help")
+		rootHelp, _ := rootResp.Data["help"].(string)
+		if !strings.Contains(rootHelp, "creds/") {
+			t.Fatalf("root help missing creds/: %q", rootHelp)
+		}
+		if strings.Contains(rootHelp, "generate endpoint") || strings.Contains(rootHelp, "Vault") {
+			t.Fatalf("root help contains stale text: %q", rootHelp)
+		}
+
+		rotateResp, err := logical.ReadWithData("cloudflare/config/rotate-root", map[string][]string{"help": {"1"}})
+		fatalIf(t, err, "rotate-root-help")
+		rotateHelp, _ := rotateResp.Data["help"].(string)
+		if !strings.Contains(rotateHelp, "OpenBao") || strings.Contains(rotateHelp, "Vault") {
+			t.Fatalf("unexpected rotate-root help output: %q", rotateHelp)
+		}
+
+		openapiCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		raw, err := logical.ReadRawWithContext(openapiCtx, "sys/internal/specs/openapi")
 		fatalIf(t, err, "openapi")
 		defer func() { _ = raw.Body.Close() }()
 

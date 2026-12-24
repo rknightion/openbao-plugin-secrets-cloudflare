@@ -108,7 +108,7 @@ func (b *cloudflareBackend) secretTokenRevoke(ctx context.Context, req *logical.
 	return nil, nil
 }
 
-// secretTokenRenew extends the Vault lease within the bounds fixed at issuance.
+// secretTokenRenew extends the OpenBao lease within the bounds fixed at issuance.
 // The Cloudflare-side expiry was set to max_ttl at creation, so MaxTTL must be
 // the same value used then — not the current config — otherwise the lease could
 // outlive the (already expired) Cloudflare token.

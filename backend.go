@@ -35,7 +35,7 @@ func Factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend,
 type cloudflareBackend struct {
 	*framework.Backend
 	// lock serializes read-modify-write mutations of the config and role
-	// entries. Vault core does not serialize concurrent logical requests to the
+	// entries. OpenBao core does not serialize concurrent logical requests to the
 	// same storage key across a Get+Put, so without this two concurrent writes
 	// could lose an update (e.g. a rotated parent token clobbered back).
 	lock sync.RWMutex
@@ -51,7 +51,7 @@ type cloudflareBackend struct {
 	// every client this backend builds. It is not settable through any
 	// configured path: unit tests assign it directly, and the compiled plugin
 	// honors the CLOUDFLARE_API_BASE_URL environment variable (set per plugin
-	// at catalog registration, or on the Vault server process) so integration
+	// at catalog registration, or on the OpenBao server process) so integration
 	// suites can point it at a mock. The environment is operator-controlled -
 	// the same trust level as the plugin binary itself.
 	apiBaseURL string
@@ -168,7 +168,7 @@ func newBackend(m *pluginMetrics) *cloudflareBackend {
 
 const backendHelp = `
 The Cloudflare secrets engine generates dynamic, short-lived Cloudflare API
-tokens. Configure it with a parent account ID and API token, then read from the
-generate endpoint to mint scoped tokens. Each generated token is leased by Vault
-and revoked (deleted from Cloudflare) when its lease expires.
+tokens. Configure it with a parent API token or an OAuth grant, define a role,
+and read from creds/<role> to mint scoped tokens. Each generated token is leased
+by OpenBao and revoked (deleted from Cloudflare) when its lease expires.
 `
