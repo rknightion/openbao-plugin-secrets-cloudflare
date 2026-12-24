@@ -36,7 +36,18 @@ token_name         obao-dns-editor-<unix-time>-<8-hex>
 | `role` | The role that minted the token. |
 | `r2_access_key_id`, `r2_secret_access_key`, `r2_endpoint` | Present only for roles with `r2_s3_credentials=true`. See [R2 S3 credentials](#r2-s3-credentials). |
 
-The `creds` path takes no parameters. A write that carries any is rejected as an unknown field.
+You can pass an optional `ttl` parameter on either a read or a write:
+
+```sh
+bao read cloudflare/creds/dns-editor ttl=5m
+bao write cloudflare/creds/dns-editor ttl=5m
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `ttl` | duration | role or config `ttl` | Optional lease TTL for this token, between `1s` and the effective maximum TTL. |
+
+Any other parameter on a write is rejected as an unknown field.
 
 ### Token names
 
@@ -45,6 +56,8 @@ The plugin names a token `obao-<role>-<unix-time>-<8 hex>`. The role is cut to 6
 ## Lease times
 
 The lease TTL and maximum TTL come from the role when it sets them, and from the config otherwise. The maximum TTL is then cut to the mount's maximum lease TTL, and if the TTL is longer than the maximum, it is cut to the maximum.
+
+If you pass `ttl` on the request, it must be between `1s` and that effective maximum TTL. Values below `1s` or above the maximum fail with HTTP 400 naming the maximum, without calling Cloudflare. When `ttl` is accepted, both the lease TTL and the lease maximum TTL are set to it, so `expires_on` and renewal bounds follow it.
 
 The token is created at Cloudflare with an `expires_on` of the mint time plus the maximum TTL plus 5 minutes. It is a backstop: if OpenBao never revokes the token, Cloudflare still stops accepting it.
 
@@ -98,6 +111,7 @@ The check counts every token in the context, not only those this mount minted.
 
 | You see | Likely cause |
 | --- | --- |
+| `ttl must be between 1s and <max>` | Requested `ttl` is zero, negative or above the effective maximum TTL. |
 | `role "<name>" does not exist` | No role of that name. |
 | `cloudflare backend not configured; write to the config endpoint first` | The mount has no configuration. |
 | `account credentials are not configured: ...` or `user credentials are not configured: ...` | The role's context has no parent credential in the config. |

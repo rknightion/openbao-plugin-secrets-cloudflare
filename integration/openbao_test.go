@@ -736,6 +736,76 @@ func TestOpenBao(t *testing.T) {
 		}
 	})
 
+	t.Run("creds: bao read ttl= caps lease, expires_on, and renewal", func(t *testing.T) {
+		homeDir := t.TempDir()
+		before := time.Now().UTC()
+		cmd := exec.CommandContext(ctx, baoBin, "read", "-format=json", "cloudflare/creds/dns", "ttl=5m")
+		cmd.Env = append(os.Environ(),
+			"BAO_ADDR="+baoAddr,
+			"BAO_TOKEN="+rootToken,
+			"HOME="+homeDir,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bao read ttl=5m failed: %v\n%s", err, out)
+		}
+
+		var parsed struct {
+			LeaseID       string         `json:"lease_id"`
+			LeaseDuration int            `json:"lease_duration"`
+			Renewable     bool           `json:"renewable"`
+			Data          map[string]any `json:"data"`
+		}
+		fatalIf(t, json.Unmarshal(out, &parsed), "decode bao read json")
+		if parsed.LeaseDuration != 300 || parsed.LeaseID == "" || !parsed.Renewable {
+			t.Fatalf("unexpected lease from bao read ttl=5m: %+v", parsed)
+		}
+		tokenID, _ := parsed.Data["token_id"].(string)
+		if tokenID == "" {
+			t.Fatalf("missing token_id in bao read output: %v", parsed.Data)
+		}
+
+		rawExpiresOn, _ := fake.last()["expires_on"].(string)
+		expiresOn, err := time.Parse(time.RFC3339, rawExpiresOn)
+		fatalIf(t, err, "parse expires_on")
+		wantMin := before.Add(9*time.Minute + 45*time.Second)
+		wantMax := time.Now().UTC().Add(10*time.Minute + 15*time.Second)
+		if expiresOn.Before(wantMin) || expiresOn.After(wantMax) {
+			t.Fatalf("expires_on = %s, want within [%s, %s]", expiresOn, wantMin, wantMax)
+		}
+
+		// Renewal cannot pass the 5m total cap set by the per-request ttl.
+		renewed, err := sys.RenewWithContext(ctx, parsed.LeaseID, 3600)
+		fatalIf(t, err, "renew per-request ttl lease")
+		if renewed.LeaseDuration <= 0 || renewed.LeaseDuration > 300 {
+			t.Fatalf("renewed lease duration = %d, want in (0, 300]", renewed.LeaseDuration)
+		}
+
+		// Out-of-bounds ttl fails with HTTP 400 naming the maximum and makes no Cloudflare call.
+		activeBefore := fake.activeCount()
+		badCmd := exec.CommandContext(ctx, baoBin, "read", "cloudflare/creds/dns", "ttl=3h")
+		badCmd.Env = append(os.Environ(),
+			"BAO_ADDR="+baoAddr,
+			"BAO_TOKEN="+rootToken,
+			"HOME="+homeDir,
+		)
+		badOut, badErr := badCmd.CombinedOutput()
+		if badErr == nil {
+			t.Fatalf("expected bao read ttl=3h to fail, got:\n%s", badOut)
+		}
+		if !strings.Contains(string(badOut), "2h0m0s") {
+			t.Fatalf("expected error naming 2h0m0s max, got:\n%s", badOut)
+		}
+		if fake.activeCount() != activeBefore {
+			t.Fatalf("invalid ttl minted a token in Cloudflare: before=%d after=%d", activeBefore, fake.activeCount())
+		}
+
+		fatalIf(t, sys.RevokeWithContext(ctx, parsed.LeaseID), "revoke per-request ttl lease")
+		if fake.isActive(tokenID) {
+			t.Fatalf("token %s still active after revoke", tokenID)
+		}
+	})
+
 	t.Run("rotate-root: old parent dies, minting continues on the new value", func(t *testing.T) {
 		before := fake.liveParent()
 

@@ -89,7 +89,11 @@ Response: `token_type` and `permission_groups` (each entry carrying `id`, `name`
 
 ### `creds/<name>`
 
-No parameters. Response: `token`, `token_id`, `token_name`, `role`, and for roles with `r2_s3_credentials=true`, `r2_access_key_id`, `r2_secret_access_key` and `r2_endpoint`. The response carries a lease.
+| Field | Type | Default |
+| --- | --- | --- |
+| `ttl` | duration | role or config `ttl` |
+
+Response: `token`, `token_id`, `token_name`, `role`, and for roles with `r2_s3_credentials=true`, `r2_access_key_id`, `r2_secret_access_key` and `r2_endpoint`. The response carries a lease.
 
 ### `tidy`
 
