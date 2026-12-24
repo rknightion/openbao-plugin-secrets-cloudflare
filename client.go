@@ -20,7 +20,7 @@ const cloudflareAPIBase = "https://api.cloudflare.com/client/v4"
 
 const (
 	// maxResponseBytes bounds how much of a Cloudflare response body is read
-	// into memory, protecting the Vault process from a malicious or
+	// into memory, protecting the OpenBao process from a malicious or
 	// malfunctioning endpoint returning an unbounded body. Token responses are
 	// a few KB at most.
 	maxResponseBytes = 2 << 20 // 2 MiB
@@ -412,7 +412,7 @@ func (c *cloudflareClient) doOnce(ctx context.Context, method, reqURL string, bo
 	}
 
 	// Bound the read: token responses are tiny, and an unbounded body from a
-	// misbehaving endpoint must not exhaust Vault's memory.
+	// misbehaving endpoint must not exhaust OpenBao's memory.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return res, newCFError(method, resp.StatusCode, 0, err)

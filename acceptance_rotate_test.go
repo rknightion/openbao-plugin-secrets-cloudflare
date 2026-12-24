@@ -16,7 +16,7 @@ import (
 // It is DESTRUCTIVE and opt-in: rotate-root rolls the configured parent token's
 // value in place, and the plugin deliberately never returns that new value, so
 // after this test the token supplied via CLOUDFLARE_API_TOKEN is invalidated and
-// its new value is only recoverable from Vault storage. Run it ONLY with a
+// its new value is only recoverable from OpenBao storage. Run it ONLY with a
 // throwaway token you are willing to discard.
 //
 // Requires: OPENBAO_ACC=1, CLOUDFLARE_ROTATE_ROOT_DESTRUCTIVE=1,

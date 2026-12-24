@@ -25,7 +25,7 @@ const (
 	defaultMax = 24 * time.Hour
 
 	// expiryBackstopBuffer is added to a token's max_ttl when setting its
-	// Cloudflare-side expires_on, so the token always outlives the Vault lease's
+	// Cloudflare-side expires_on, so the token always outlives the OpenBao lease's
 	// latest possible end despite lease-commit delay and clock skew.
 	expiryBackstopBuffer = 5 * time.Minute
 )
@@ -533,7 +533,7 @@ type walRotateRoot struct {
 	TokenID   string `json:"token_id"`
 }
 
-// walRollback is invoked by Vault's rollback manager for WAL entries older
+// walRollback is invoked by OpenBao's rollback manager for WAL entries older
 // than WALRollbackMinAge. For a rotate-root entry it checks whether the stored
 // parent credential still authenticates:
 //   - it does: the rotation either completed (new value persisted) or never
@@ -606,7 +606,7 @@ func pathConfigRotateRoot(b *cloudflareBackend) *framework.Path {
 		HelpSynopsis: "Rotate a parent Cloudflare API token in place.",
 		HelpDescription: `Rolls the configured parent token's value via the Cloudflare API and
 stores the new value, so the bootstrap credential is owned and rotatable by
-Vault. The token's ID and permissions are preserved; only the secret changes.
+OpenBao. The token's ID and permissions are preserved; only the secret changes.
 The plaintext value is never returned.`,
 	}
 }
@@ -614,7 +614,7 @@ The plaintext value is never returned.`,
 // pathConfigRotateRoot rolls a configured parent token's value and persists it.
 // It discovers the token's own ID via the verify endpoint, rolls the value, and
 // writes the new value back to config. The old value is invalidated by
-// Cloudflare, so the bootstrap credential becomes Vault-owned.
+// Cloudflare, so the bootstrap credential becomes OpenBao-owned.
 func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	b.lock.Lock()
 	defer b.lock.Unlock()
