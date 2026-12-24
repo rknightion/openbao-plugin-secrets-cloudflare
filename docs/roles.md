@@ -61,12 +61,24 @@ A role read returns `token_type`, `account_id`, `policies`, `request_ip_in`, `re
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `effect` | no | `allow` (the default) or `deny`. Any other value is rejected. |
-| `permission_groups` | yes | One or more entries, each `{"id": "..."}` or `{"name": "..."}`. An entry with neither is rejected. |
+| `permission_groups` | yes | One or more entries, each `{"id": "..."}` or `{"name": "..."}`. A present-but-blank `id` is rejected, a blank `name` is treated as missing, and an entry with neither is rejected. |
 | `resources` | yes | A non-empty JSON object that names the Cloudflare resources the policy applies to. The plugin passes it to Cloudflare as written. |
 
 The array must hold at least one policy.
 
-Reference permission groups by `id`. A `name` costs one extra call to Cloudflare's permission group list on every mint, and fails if more than one group shares the name (`cloudflare permission group name "<name>" is ambiguous`). A name that no group has fails with `unknown cloudflare permission group name "<name>"`. Names match without regard to case. If an entry has both, the `id` is used. Cloudflare lists the available groups for an account at `GET /accounts/<account-id>/tokens/permission_groups`, and for a user at `GET /user/tokens/permission_groups`.
+Reference permission groups by `id`. A `name` costs one extra call to Cloudflare's permission group list on every mint, and fails if more than one group shares the name (`cloudflare permission group name "<name>" is ambiguous`). A name that no group has fails with `unknown cloudflare permission group name "<name>"`. Names match without regard to case. If an entry has both, the `id` is used. Role writes validate `policies` locally without calling Cloudflare.
+
+## Discover permission groups
+
+Read `permission-groups` to list the groups available to your configured parent credential without calling Cloudflare directly:
+
+```sh
+bao read cloudflare/permission-groups
+bao read cloudflare/permission-groups token_type="account" name="dns"
+bao read cloudflare/permission-groups token_type="user"
+```
+
+The endpoint accepts `token_type` (`account`, the default, or `user`) and an optional `name` substring filter applied locally without regard to case. Each entry in `permission_groups` returns `id`, `name`, `scopes` and `is_selectable`. Copy the `id` values into your role `policies`. See [API paths](reference/api.md#permission-groups).
 
 These `resources` objects cover common scopes:
 

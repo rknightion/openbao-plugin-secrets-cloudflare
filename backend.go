@@ -135,6 +135,7 @@ func newBackend(m *pluginMetrics) *cloudflareBackend {
 				pathConfig(b),
 				pathConfigRotateRoot(b),
 				pathCreds(b),
+				pathPermissionGroups(b),
 				pathInfo(b),
 				pathMetrics(b),
 			},
