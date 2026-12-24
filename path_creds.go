@@ -196,6 +196,7 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 	token, err := b.createTokenWithinSafetyBudget(ctx, client, scope, tokenReq)
 	if err != nil {
 		if errors.Is(err, errTokenSafetyBudgetExhausted) {
+			outcome = metricOutcomeQuotaExhausted
 			return nil, logical.CodedError(
 				http.StatusTooManyRequests,
 				"cloudflare %s token safety budget is exhausted; revoke tokens or run tidy before minting more",
