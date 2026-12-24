@@ -44,7 +44,7 @@ Cloudflare's rate limit answers with status 429. The plugin retries a rate-limit
 | `verifying parent token before rotation: ...` | Cloudflare did not accept the stored token. Nothing was rolled. |
 | `aborting rotation, storage is not writable (nothing was invalidated)` | Fix storage and retry. The old token is still valid. |
 | `rolling parent token: outcome is unknown; recovery WAL retained for verification` | The roll may have happened. The plugin checks the stored token later. See [Recovering from an interrupted rotation](configuration.md#recovering-from-an-interrupted-rotation). |
-| `parent token (id <id>) was rolled at Cloudflare but persisting the new value failed` | The stored token is now invalid. Retry the rotation at once, or write a fresh top-level parent token to `config`. |
+| `parent token (id <id>) was rolled at Cloudflare but persisting the new value failed` | The stored token is now invalid. Do not retry the rotation because the stored token no longer authenticates. Create a new top-level parent token in the Cloudflare dashboard and write it to `config`. |
 
 A parent token that was created through the API cannot hold token-management permissions, and so cannot be rotated. Create the parent token in the Cloudflare dashboard. See [Security](security.md).
 
