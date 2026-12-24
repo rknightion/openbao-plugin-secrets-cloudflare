@@ -17,3 +17,4 @@ Modifications:
 - Ported integration tests to OpenBao (bao) and added OpenBao documentation and security model.
 - Added an OAuth credential mode for the account context (config/oauth/start, config/oauth/callback).
 - Added an authenticated permission-groups discovery endpoint and stricter policy validation.
+- Added optional per-request ttl override on credential minting (creds/<name> read and update).

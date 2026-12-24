@@ -52,6 +52,10 @@ func pathCreds(b *cloudflareBackend) *framework.Path {
 				Description: "Name of the role to generate a token from.",
 				Required:    true,
 			},
+			"ttl": {
+				Type:        framework.TypeSignedDurationSecond,
+				Description: "Optional lease TTL for this token, between 1s and the effective maximum TTL (role, config, and mount). When set, both the lease TTL and max_ttl for this token are fixed to this value.",
+			},
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.ReadOperation: &framework.PathOperation{
@@ -126,8 +130,24 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 	if mountMax := b.System().MaxLeaseTTL(); mountMax > 0 && mountMax < maxTTL {
 		maxTTL = mountMax
 	}
-	if maxTTL > 0 && ttl > maxTTL {
+	if maxTTL <= 0 {
+		maxTTL = defaultMax
+	}
+	if ttl > maxTTL {
 		ttl = maxTTL
+	}
+
+	if v, ok := d.GetOk("ttl"); ok {
+		requestedTTL := time.Duration(v.(int)) * time.Second
+		if requestedTTL < time.Second || requestedTTL > maxTTL {
+			return nil, logical.CodedError(
+				http.StatusBadRequest,
+				"ttl must be between 1s and %s",
+				maxTTL,
+			)
+		}
+		ttl = requestedTTL
+		maxTTL = requestedTTL
 	}
 
 	// Select the parent credential for this role's token context; fail clearly

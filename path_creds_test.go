@@ -1154,3 +1154,269 @@ func TestCredsAcquireMintLock(t *testing.T) {
 		release()
 	})
 }
+
+func TestCredsTTLOverride(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	setupEnv := func(t *testing.T, mountMax, configMax, roleTTL, roleMax string, namedPolicy bool) (*cloudflareBackend, logical.Storage, *atomic.Int32, *atomic.Value) {
+		t.Helper()
+		var apiCalls atomic.Int32
+		var lastExpiresOn atomic.Value
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiCalls.Add(1)
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens/permission_groups"):
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"DNS Read","scopes":["com.cloudflare.api.account.zone"],"is_selectable":true}]}`)
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens"):
+				writeTokenCountEnvelope(w, 0)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens"):
+				var body createTokenRequest
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode create request: %v", err)
+				}
+				lastExpiresOn.Store(body.ExpiresOn)
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-1","value":"val-1","name":"obao-r-1"}}`)
+			default:
+				writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		sys := logical.TestSystemView()
+		if mountMax != "" {
+			d, err := time.ParseDuration(mountMax)
+			if err != nil {
+				t.Fatalf("parse mountMax %q: %v", mountMax, err)
+			}
+			sys.MaxLeaseTTLVal = d
+		}
+		storage := &logical.InmemStorage{}
+		b := newCredsTestBackend(t, srv.URL, storage, sys)
+		b.now = func() time.Time { return now }
+		ctx := context.Background()
+
+		cfg := map[string]interface{}{
+			"cloudflare_account_id": testAccountID,
+			"cloudflare_api_token":  "parent",
+			"ttl":                   "30m",
+			"max_ttl":               "24h",
+		}
+		if configMax != "" {
+			cfg["max_ttl"] = configMax
+		}
+		mustWrite(t, ctx, b, storage, "config", cfg)
+
+		policies := testPoliciesAccount
+		if namedPolicy {
+			policies = `[{"permission_groups":[{"name":"DNS Read"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`
+		}
+		roleData := map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   policies,
+		}
+		if roleTTL != "" {
+			roleData["ttl"] = roleTTL
+		}
+		if roleMax != "" {
+			roleData["max_ttl"] = roleMax
+		}
+		mustWrite(t, ctx, b, storage, "role/r", roleData)
+
+		return b, storage, &apiCalls, &lastExpiresOn
+	}
+
+	t.Run("valid_ttl_on_read_and_update_sets_bounds_expires_on_and_renewal", func(t *testing.T) {
+		ctx := context.Background()
+		for _, op := range []struct {
+			name string
+			op   logical.Operation
+		}{
+			{name: "read", op: logical.ReadOperation},
+			{name: "update", op: logical.UpdateOperation},
+		} {
+			t.Run(op.name, func(t *testing.T) {
+				b, storage, apiCalls, lastExpiresOn := setupEnv(t, "4h", "3h", "30m", "2h", false)
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: op.op,
+					Path:      "creds/r",
+					Storage:   storage,
+					Data:      map[string]interface{}{"ttl": "5m"},
+				})
+				if err != nil || resp == nil || resp.IsError() || resp.Secret == nil {
+					t.Fatalf("creds %s with ttl=5m failed: err=%v resp=%v", op.name, err, resp)
+				}
+				if resp.Secret.TTL != 5*time.Minute {
+					t.Errorf("Secret.TTL = %s, want 5m", resp.Secret.TTL)
+				}
+				if resp.Secret.MaxTTL != 5*time.Minute {
+					t.Errorf("Secret.MaxTTL = %s, want 5m", resp.Secret.MaxTTL)
+				}
+				if got := resp.Secret.InternalData["ttl_seconds"]; got != float64(300) {
+					t.Errorf("InternalData[ttl_seconds] = %v, want 300", got)
+				}
+				if got := resp.Secret.InternalData["max_ttl_seconds"]; got != float64(300) {
+					t.Errorf("InternalData[max_ttl_seconds] = %v, want 300", got)
+				}
+				wantExpires := now.Add(5*time.Minute + expiryBackstopBuffer).Format(time.RFC3339)
+				if got := lastExpiresOn.Load(); got != wantExpires {
+					t.Errorf("expires_on = %v, want %s", got, wantExpires)
+				}
+				if apiCalls.Load() == 0 {
+					t.Error("expected Cloudflare API calls for valid mint")
+				}
+
+				renewed, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.RenewOperation,
+					Path:      "creds/r",
+					Storage:   storage,
+					Secret:    resp.Secret,
+				})
+				if err != nil || renewed == nil || renewed.IsError() || renewed.Secret == nil {
+					t.Fatalf("renew failed: err=%v resp=%v", err, renewed)
+				}
+				if renewed.Secret.TTL != 5*time.Minute || renewed.Secret.MaxTTL != 5*time.Minute {
+					t.Errorf("renewed bounds = (%s, %s), want (5m, 5m)", renewed.Secret.TTL, renewed.Secret.MaxTTL)
+				}
+			})
+		}
+	})
+
+	t.Run("boundary_values_1s_and_mount_capped_max", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage, _, lastExpiresOn := setupEnv(t, "90m", "4h", "30m", "2h", false)
+
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+			Data:      map[string]interface{}{"ttl": "1s"},
+		})
+		if err != nil || resp == nil || resp.IsError() || resp.Secret == nil {
+			t.Fatalf("ttl=1s failed: err=%v resp=%v", err, resp)
+		}
+		if resp.Secret.TTL != time.Second || resp.Secret.MaxTTL != time.Second {
+			t.Errorf("ttl=1s bounds = (%s, %s), want (1s, 1s)", resp.Secret.TTL, resp.Secret.MaxTTL)
+		}
+
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+			Data:      map[string]interface{}{"ttl": "90m"},
+		})
+		if err != nil || resp == nil || resp.IsError() || resp.Secret == nil {
+			t.Fatalf("ttl=90m at mount cap failed: err=%v resp=%v", err, resp)
+		}
+		if resp.Secret.TTL != 90*time.Minute || resp.Secret.MaxTTL != 90*time.Minute {
+			t.Errorf("ttl=90m bounds = (%s, %s), want (90m, 90m)", resp.Secret.TTL, resp.Secret.MaxTTL)
+		}
+		wantExpires := now.Add(90*time.Minute + expiryBackstopBuffer).Format(time.RFC3339)
+		if got := lastExpiresOn.Load(); got != wantExpires {
+			t.Errorf("expires_on = %v, want %s", got, wantExpires)
+		}
+	})
+
+	t.Run("omitting_ttl_keeps_resolved_bounds", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage, _, lastExpiresOn := setupEnv(t, "4h", "3h", "30m", "2h", false)
+
+		for _, op := range []logical.Operation{logical.ReadOperation, logical.UpdateOperation} {
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: op,
+				Path:      "creds/r",
+				Storage:   storage,
+			})
+			if err != nil || resp == nil || resp.IsError() || resp.Secret == nil {
+				t.Fatalf("op %v without ttl failed: err=%v resp=%v", op, err, resp)
+			}
+			if resp.Secret.TTL != 30*time.Minute || resp.Secret.MaxTTL != 2*time.Hour {
+				t.Errorf("op %v bounds = (%s, %s), want (30m, 2h)", op, resp.Secret.TTL, resp.Secret.MaxTTL)
+			}
+			wantExpires := now.Add(2*time.Hour + expiryBackstopBuffer).Format(time.RFC3339)
+			if got := lastExpiresOn.Load(); got != wantExpires {
+				t.Errorf("op %v expires_on = %v, want %s", op, got, wantExpires)
+			}
+		}
+	})
+
+	t.Run("invalid_ttl_returns_400_naming_max_without_cloudflare_calls", func(t *testing.T) {
+		ctx := context.Background()
+		cases := []struct {
+			name     string
+			mountMax string
+			roleMax  string
+			ttl      any
+			wantMax  string
+		}{
+			{name: "zero_int", mountMax: "4h", roleMax: "2h", ttl: 0, wantMax: "2h0m0s"},
+			{name: "zero_string", mountMax: "4h", roleMax: "2h", ttl: "0s", wantMax: "2h0m0s"},
+			{name: "subsecond", mountMax: "4h", roleMax: "2h", ttl: "500ms", wantMax: "2h0m0s"},
+			{name: "negative_int", mountMax: "4h", roleMax: "2h", ttl: -5, wantMax: "2h0m0s"},
+			{name: "negative_duration", mountMax: "4h", roleMax: "2h", ttl: "-10s", wantMax: "2h0m0s"},
+			{name: "above_role_max", mountMax: "4h", roleMax: "2h", ttl: "2h1s", wantMax: "2h0m0s"},
+			{name: "above_mount_cap", mountMax: "90m", roleMax: "2h", ttl: "91m", wantMax: "1h30m0s"},
+			{name: "above_config_max", mountMax: "4h", roleMax: "", ttl: "4h", wantMax: "3h0m0s"},
+		}
+
+		for _, tc := range cases {
+			for _, op := range []struct {
+				name string
+				op   logical.Operation
+			}{
+				{name: "read", op: logical.ReadOperation},
+				{name: "update", op: logical.UpdateOperation},
+			} {
+				t.Run(tc.name+"_"+op.name, func(t *testing.T) {
+					b, storage, apiCalls, _ := setupEnv(t, tc.mountMax, "3h", "30m", tc.roleMax, true)
+					resp, err := b.HandleRequest(ctx, &logical.Request{
+						Operation: op.op,
+						Path:      "creds/r",
+						Storage:   storage,
+						Data:      map[string]interface{}{"ttl": tc.ttl},
+					})
+					if resp != nil {
+						t.Fatalf("expected nil response on coded error, got %#v", resp)
+					}
+					var coded logical.HTTPCodedError
+					if !errors.As(err, &coded) || coded.Code() != http.StatusBadRequest {
+						t.Fatalf("err = %T %v, want HTTP 400", err, err)
+					}
+					if !strings.Contains(err.Error(), tc.wantMax) {
+						t.Fatalf("err %q does not name effective max %q", err.Error(), tc.wantMax)
+					}
+					if got := apiCalls.Load(); got != 0 {
+						t.Fatalf("expected 0 Cloudflare API calls on invalid ttl, got %d", got)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("unknown_write_field_alongside_ttl_rejected_with_400", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage, apiCalls, _ := setupEnv(t, "4h", "3h", "30m", "2h", false)
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"ttl":   "5m",
+				"bogus": "unexpected",
+			},
+		})
+		if resp != nil {
+			t.Fatalf("expected nil response, got %#v", resp)
+		}
+		var coded logical.HTTPCodedError
+		if !errors.As(err, &coded) || coded.Code() != http.StatusBadRequest {
+			t.Fatalf("err = %T %v, want HTTP 400", err, err)
+		}
+		if err.Error() != "unknown field: bogus" {
+			t.Fatalf("err = %q, want %q", err.Error(), "unknown field: bogus")
+		}
+		if got := apiCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 Cloudflare API calls, got %d", got)
+		}
+	})
+}
