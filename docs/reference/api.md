@@ -18,6 +18,7 @@ This page lists every path under the mount, the operations each supports and whe
 | `config/oauth/callback` | read | no | [OAuth mode](../oauth-mode.md) |
 | `role/<name>` | read, create, update, delete | yes | [Roles](../roles.md) |
 | `role/` | list | yes | [Roles](../roles.md) |
+| `permission-groups` | read | yes | [Roles](../roles.md#discover-permission-groups) |
 | `creds/<name>` | read, update | yes | [Credentials and leases](../credentials.md) |
 | `tidy` | update | yes | [Token tidying](../tidy.md) |
 | `tidy/status` | read | yes | [Token tidying](../tidy.md#read-the-status) |
@@ -73,6 +74,15 @@ Reads the query parameters `state`, `code` and `error`. The response is plain te
 | `r2_s3_credentials` | bool | `false` |
 | `ttl` | duration | config `ttl` |
 | `max_ttl` | duration | config `max_ttl` |
+
+### `permission-groups`
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `token_type` | string | `account` |
+| `name` | string | `""` |
+
+Response: `token_type` and `permission_groups` (each entry carrying `id`, `name`, `scopes` and `is_selectable`).
 
 ### `creds/<name>`
 

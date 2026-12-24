@@ -1,6 +1,7 @@
 package cloudflaresecrets
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -247,6 +248,31 @@ func (b *cloudflareBackend) getRole(ctx context.Context, s logical.Storage, name
 	return &role, nil
 }
 
+type optionalJSONString struct {
+	present bool
+	value   string
+}
+
+func (o *optionalJSONString) UnmarshalJSON(data []byte) error {
+	o.present = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		o.value = ""
+		return nil
+	}
+	return json.Unmarshal(data, &o.value)
+}
+
+type permissionGroupInput struct {
+	ID   optionalJSONString `json:"id"`
+	Name optionalJSONString `json:"name"`
+}
+
+type policyInput struct {
+	Effect           string                 `json:"effect"`
+	Resources        json.RawMessage        `json:"resources"`
+	PermissionGroups []permissionGroupInput `json:"permission_groups"`
+}
+
 // parsePolicies validates the operator-supplied policies JSON and applies
 // defaults (effect=allow). It does not resolve permission group names to IDs;
 // that happens at generation time against the live permission group list.
@@ -256,34 +282,53 @@ func parsePolicies(raw string) ([]policy, error) {
 		return nil, fmt.Errorf("policies is empty")
 	}
 
-	var policies []policy
+	var inputs []policyInput
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&policies); err != nil {
+	if err := dec.Decode(&inputs); err != nil {
 		return nil, fmt.Errorf("must be a JSON array of policy objects: %w", err)
 	}
-	if len(policies) == 0 {
+	if len(inputs) == 0 {
 		return nil, fmt.Errorf("at least one policy is required")
 	}
 
-	for i := range policies {
-		p := &policies[i]
-		if p.Effect == "" {
-			p.Effect = "allow"
+	policies := make([]policy, len(inputs))
+	for i := range inputs {
+		in := &inputs[i]
+		effect := in.Effect
+		if effect == "" {
+			effect = "allow"
 		}
-		if p.Effect != "allow" && p.Effect != "deny" {
+		if effect != "allow" && effect != "deny" {
 			return nil, fmt.Errorf("policy %d: effect must be \"allow\" or \"deny\"", i)
 		}
-		if len(p.PermissionGroups) == 0 {
+		if len(in.PermissionGroups) == 0 {
 			return nil, fmt.Errorf("policy %d: at least one permission_group is required", i)
 		}
-		for j, pg := range p.PermissionGroups {
-			if pg.ID == "" && pg.Name == "" {
+		pgs := make([]permissionGroup, len(in.PermissionGroups))
+		for j, pgIn := range in.PermissionGroups {
+			if pgIn.ID.present && strings.TrimSpace(pgIn.ID.value) == "" {
+				return nil, fmt.Errorf("policy %d: permission_group %d has blank \"id\"", i, j)
+			}
+			name := pgIn.Name.value
+			if strings.TrimSpace(name) == "" {
+				name = ""
+			}
+			if pgIn.ID.value == "" && name == "" {
 				return nil, fmt.Errorf("policy %d: permission_group %d needs an \"id\" or \"name\"", i, j)
 			}
+			pgs[j] = permissionGroup{
+				ID:   pgIn.ID.value,
+				Name: name,
+			}
 		}
-		if err := validateResources(p.Resources); err != nil {
+		if err := validateResources(in.Resources); err != nil {
 			return nil, fmt.Errorf("policy %d: %w", i, err)
+		}
+		policies[i] = policy{
+			Effect:           effect,
+			Resources:        in.Resources,
+			PermissionGroups: pgs,
 		}
 	}
 	return policies, nil

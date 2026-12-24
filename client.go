@@ -239,6 +239,16 @@ type permissionGroup struct {
 	Name string `json:"name,omitempty"`
 }
 
+// permissionGroupSummary is a permission group returned by Cloudflare's
+// discovery endpoint. It is kept separate from permissionGroup so discovery
+// fields such as scopes and is_selectable can never enter a createTokenRequest.
+type permissionGroupSummary struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Scopes       []string `json:"scopes"`
+	IsSelectable bool     `json:"is_selectable"`
+}
+
 // policy is a single access policy attached to a token. Resources is passed
 // through verbatim so the full Cloudflare resource model (account, zone,
 // all-zones, user, r2, ...) is supported.
@@ -445,6 +455,20 @@ func (c *cloudflareClient) listPermissionGroups(ctx context.Context, scope token
 		return nil, err
 	}
 	var pgs []permissionGroup
+	if err := c.do(ctx, http.MethodGet, base+"/tokens/permission_groups", nil, &pgs); err != nil {
+		return nil, err
+	}
+	return pgs, nil
+}
+
+// listPermissionGroupSummaries returns the permission groups available in a
+// scope along with their scopes and selectability metadata.
+func (c *cloudflareClient) listPermissionGroupSummaries(ctx context.Context, scope tokenScope) ([]permissionGroupSummary, error) {
+	base, err := scope.basePath()
+	if err != nil {
+		return nil, err
+	}
+	var pgs []permissionGroupSummary
 	if err := c.do(ctx, http.MethodGet, base+"/tokens/permission_groups", nil, &pgs); err != nil {
 		return nil, err
 	}

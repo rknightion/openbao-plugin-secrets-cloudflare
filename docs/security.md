@@ -31,7 +31,7 @@ Read this before deploying `openbao-plugin-secrets-cloudflare` against a product
 | Actor | Paths / Surface | Capability |
 | --- | --- | --- |
 | (a) Credential consumers | `creds/<role>` (read / update) | Mint leased tokens from pre-defined roles |
-| (b) Role authors | `role/*` (create / update / read / list / delete) | Define `policies`, `account_id`, `request_ip_*`, `r2_s3_credentials`, TTLs |
+| (b) Role authors | `role/*` (create / update / read / list / delete), `permission-groups` (read) | Define `policies`, `account_id`, `request_ip_*`, `r2_s3_credentials`, TTLs, and discover Cloudflare permission group IDs |
 | (c) Mount administrators | `config`, `config/rotate-root`, `config/oauth/start`, `tidy`, `tidy/status` | Manage parent credentials, rotate root token, start an OAuth authorization, trigger/inspect tidy |
 | (d) Unauthenticated listener reachers | `info`, `metrics`, `config/oauth/callback` | Read build metadata and Prometheus counters without an OpenBao token; reach the OAuth callback, which acts only on the `state` of an authorization a mount administrator started |
 | (e) Catalog administrators | `sys/plugins/catalog` / server environment | Control the plugin binary, `CLOUDFLARE_API_BASE_URL` and `CLOUDFLARE_OAUTH_BASE_URL` |
@@ -88,6 +88,10 @@ path "cloudflare/role/*" {
   capabilities = ["create", "read", "update", "delete", "list"]
 }
 
+path "cloudflare/permission-groups" {
+  capabilities = ["read"]
+}
+
 path "cloudflare/tidy" {
   capabilities = ["update"]
 }
@@ -102,6 +106,10 @@ Example OpenBao ACL policy for **role authors** (near-account-root; restrict tig
 ```hcl
 path "cloudflare/role/*" {
   capabilities = ["create", "read", "update", "delete", "list"]
+}
+
+path "cloudflare/permission-groups" {
+  capabilities = ["read"]
 }
 
 path "cloudflare/tidy/status" {
@@ -190,3 +198,5 @@ The plugin reads `CLOUDFLARE_API_BASE_URL` from the plugin process environment t
 - **No cross-site trigger.** `config/oauth/start` needs an OpenBao token, which a browser sends as a header and never on its own, so another site cannot start an authorization.
 
 The callback only needs to be reachable from the browser that approves the consent. Where it is exposed more widely, it can be restricted at the reverse proxy like `info` and `metrics`.
+
+`permission-groups` is not in the unauthenticated list: callers need an OpenBao token with `read` access. It calls Cloudflare with the configured parent credential (API token or OAuth grant) and scrubs upstream Cloudflare error text just like `creds`.
