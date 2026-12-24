@@ -1,6 +1,7 @@
 package cloudflaresecrets
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/go-hclog"
 	"github.com/openbao/openbao/sdk/v2/helper/consts"
 	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // fakeClock is a goroutine-safe clock for deterministic tidy tests under -race.
@@ -1389,6 +1392,486 @@ func TestTidyOAuthMode(t *testing.T) {
 		}
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("cloudflare API got %d requests, want 1 (the user target)", got)
+		}
+	})
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestTidyOAuthModeFailureAccounting verifies that when OAuth mode is on and
+// no access token can be obtained (missing grant or failed refresh), both
+// manual and periodic tidy passes record one failed account target with a
+// scrubbed error, make no Cloudflare API call for the account context, still
+// run any user target, record outcome="error" unless another target was rate
+// limited, count the failed periodic pass as the hourly attempt, and keep
+// account IDs and secrets out of tidy/status and logs.
+func TestTidyOAuthModeFailureAccounting(t *testing.T) {
+	ctx := context.Background()
+
+	newBackendWithLogs := func(t *testing.T, apiBaseURL string, oauth *fakeOAuthServer) (*cloudflareBackend, logical.Storage, *fakeClock, *syncLogBuffer) {
+		t.Helper()
+		t.Setenv("CLOUDFLARE_OAUTH_BASE_URL", oauth.srv.URL)
+		storage := &logical.InmemStorage{}
+		logs := &syncLogBuffer{}
+		conf := logical.TestBackendConfig()
+		conf.StorageView = storage
+		conf.Logger = hclog.New(&hclog.LoggerOptions{
+			Output: logs,
+			Level:  hclog.Debug,
+		})
+		clk := newFakeClock(testOAuthStart)
+		b := newBackend(newPluginMetrics(prometheus.NewRegistry()))
+		b.apiBaseURL = apiBaseURL
+		b.now = clk.Now
+		b.tidyMu.Lock()
+		b.tidyLastStart = clk.Now()
+		b.tidyMu.Unlock()
+		if err := b.Setup(ctx, conf); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+		t.Cleanup(func() { b.Cleanup(context.Background()) })
+		return b, storage, clk, logs
+	}
+
+	assertNoLeaks := func(t *testing.T, status map[string]any, logText string, secrets []string) {
+		t.Helper()
+		rawJSON, err := json.Marshal(status)
+		if err != nil {
+			t.Fatalf("marshal status: %v", err)
+		}
+		lowerStatus := strings.ToLower(string(rawJSON))
+		lowerLogs := strings.ToLower(logText)
+		for _, secret := range secrets {
+			if secret == "" {
+				continue
+			}
+			lowerSecret := strings.ToLower(secret)
+			if strings.Contains(lowerStatus, lowerSecret) {
+				t.Fatalf("tidy/status leaked %q: %s", secret, string(rawJSON))
+			}
+			if strings.Contains(lowerLogs, lowerSecret) {
+				t.Fatalf("logs leaked %q: %s", secret, logText)
+			}
+		}
+	}
+
+	t.Run("no_grant_records_one_account_error_and_error_metric", func(t *testing.T) {
+		const (
+			roleAccountA = "11111111111111111111111111111111"
+			roleAccountB = "22222222222222222222222222222222"
+		)
+		var apiCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiCalls.Add(1)
+			t.Errorf("unexpected Cloudflare API request %s %s", r.Method, r.URL.Path)
+			writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, clk, logs := newBackendWithLogs(t, srv.URL, oauth)
+		mustWrite(t, ctx, b, storage, "config", oauthConfigData())
+		// Multiple account roles must still produce a single failed account result.
+		mustWrite(t, ctx, b, storage, "role/a", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"account_id": roleAccountA,
+			"policies":   testPoliciesAccount,
+		})
+		mustWrite(t, ctx, b, storage, "role/b", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"account_id": roleAccountB,
+			"policies":   testPoliciesAccount,
+		})
+
+		before := snapshotPluginMetrics(t, b, storage)
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "tidy",
+			Storage:   storage,
+		})
+		if err != nil {
+			t.Fatalf("manual tidy: %v", err)
+		}
+		assertTidyAcceptedResponse(t, resp)
+		waitForTidyDone(t, b)
+		after := snapshotPluginMetrics(t, b, storage)
+
+		if got := apiCalls.Load(); got != 0 {
+			t.Fatalf("Cloudflare API calls = %d, want 0", got)
+		}
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_tidy_runs_total{outcome=error}": 1,
+		})
+
+		status := readTidyStatus(t, b, storage)
+		lp, ok := status["last_pass"].(map[string]any)
+		if !ok {
+			t.Fatalf("last_pass = %#v, want non-nil map", status["last_pass"])
+		}
+		targets, _ := lp["targets"].([]map[string]any)
+		if len(targets) != 1 {
+			t.Fatalf("targets len = %d (%#v), want 1 failed account target", len(targets), targets)
+		}
+		tgt := targets[0]
+		if tgt["token_type"] != tokenTypeAccount {
+			t.Fatalf("target[0].token_type = %#v, want %q", tgt["token_type"], tokenTypeAccount)
+		}
+		if tgt["listed"] != 0 || tgt["matched"] != 0 || tgt["deleted"] != 0 || tgt["already_gone"] != 0 || tgt["total_count"] != 0 {
+			t.Fatalf("target[0] counts must be zero, got %#v", tgt)
+		}
+		errMsg, _ := tgt["error"].(string)
+		if !strings.Contains(errMsg, "config/oauth/start") {
+			t.Fatalf("target[0].error = %q, want message naming config/oauth/start", errMsg)
+		}
+		if !strings.Contains(logs.String(), "tidy target finished with error") {
+			t.Fatalf("expected warning log for failed tidy target, got logs:\n%s", logs.String())
+		}
+		assertNoLeaks(t, status, logs.String(), []string{
+			testAccountID, roleAccountA, roleAccountB, testOAuthClientSecret, "account_id",
+		})
+
+		// Periodic pass an hour later also counts once and waits another hour.
+		beforePeriodic := snapshotPluginMetrics(t, b, storage)
+		clk.Advance(time.Hour)
+		if _, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.RollbackOperation,
+			Storage:   storage,
+		}); err != nil {
+			t.Fatalf("periodic tick at +1h: %v", err)
+		}
+		waitForTidyDone(t, b)
+		clk.Advance(time.Minute)
+		if _, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.RollbackOperation,
+			Storage:   storage,
+		}); err != nil {
+			t.Fatalf("periodic tick at +1h1m: %v", err)
+		}
+		waitForTidyDone(t, b)
+		afterPeriodic := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, beforePeriodic, afterPeriodic, map[string]float64{
+			"openbao_cloudflare_tidy_runs_total{outcome=error}": 1,
+		})
+	})
+
+	t.Run("no_grant_with_user_token_runs_user_target_and_records_error", func(t *testing.T) {
+		expired := testOAuthStart.Add(-time.Minute)
+		var (
+			mu          sync.Mutex
+			apiRequests []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			apiRequests = append(apiRequests, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/user/tokens":
+				body, _ := json.Marshal(map[string]any{
+					"success":     true,
+					"result":      []tokenSummary{{ID: "u-exp", Name: "obao-user-1-deadbeef", ExpiresOn: &expired}},
+					"result_info": resultInfo{Page: 1, PerPage: 50, Count: 1, TotalCount: 1, TotalPages: 1},
+				})
+				writeEnvelope(w, http.StatusOK, string(body))
+			case r.Method == http.MethodDelete && r.URL.Path == "/user/tokens/u-exp":
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"u-exp"}}`)
+			default:
+				t.Errorf("unexpected Cloudflare API request %s %s", r.Method, r.URL.Path)
+				writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+			}
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, _, logs := newBackendWithLogs(t, srv.URL, oauth)
+		data := oauthConfigData()
+		data["cloudflare_user_api_token"] = "user-parent-secret"
+		mustWrite(t, ctx, b, storage, "config", data)
+
+		before := snapshotPluginMetrics(t, b, storage)
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "tidy",
+			Storage:   storage,
+		})
+		if err != nil {
+			t.Fatalf("tidy: %v", err)
+		}
+		assertTidyAcceptedResponse(t, resp)
+		waitForTidyDone(t, b)
+		after := snapshotPluginMetrics(t, b, storage)
+
+		mu.Lock()
+		gotReqs := slices.Clone(apiRequests)
+		mu.Unlock()
+		wantReqs := []string{"GET /user/tokens", "DELETE /user/tokens/u-exp"}
+		if !slices.Equal(gotReqs, wantReqs) {
+			t.Fatalf("Cloudflare API requests = %v, want %v", gotReqs, wantReqs)
+		}
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_tidy_runs_total{outcome=error}":      1,
+			"openbao_cloudflare_tidy_deleted_total{token_type=user}": 1,
+		})
+
+		status := readTidyStatus(t, b, storage)
+		targets := status["last_pass"].(map[string]any)["targets"].([]map[string]any)
+		if len(targets) != 2 {
+			t.Fatalf("targets len = %d (%#v), want 2 [account, user]", len(targets), targets)
+		}
+		if targets[0]["token_type"] != tokenTypeAccount || targets[0]["error"] == "" {
+			t.Fatalf("target[0] = %#v, want failed account target", targets[0])
+		}
+		if targets[1]["token_type"] != tokenTypeUser || targets[1]["error"] != "" || targets[1]["deleted"] != 1 {
+			t.Fatalf("target[1] = %#v, want successful user target with deleted=1", targets[1])
+		}
+		assertNoLeaks(t, status, logs.String(), []string{
+			testAccountID, testOAuthClientSecret, "user-parent-secret",
+		})
+	})
+
+	t.Run("no_grant_with_rate_limited_user_target_records_rate_limited_outcome", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/user/tokens" {
+				w.Header().Set("Retry-After", "0")
+				writeEnvelope(w, http.StatusTooManyRequests, `{"success":false,"errors":[{"code":10000,"message":"rate limited"}]}`)
+				return
+			}
+			t.Errorf("unexpected Cloudflare API request %s %s", r.Method, r.URL.Path)
+			writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, _, _ := newBackendWithLogs(t, srv.URL, oauth)
+		data := oauthConfigData()
+		data["cloudflare_user_api_token"] = "user-parent-secret"
+		mustWrite(t, ctx, b, storage, "config", data)
+
+		before := snapshotPluginMetrics(t, b, storage)
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "tidy",
+			Storage:   storage,
+		})
+		if err != nil {
+			t.Fatalf("tidy: %v", err)
+		}
+		assertTidyAcceptedResponse(t, resp)
+		waitForTidyDone(t, b)
+		after := snapshotPluginMetrics(t, b, storage)
+
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_tidy_runs_total{outcome=rate_limited}": 1,
+		})
+		status := readTidyStatus(t, b, storage)
+		targets := status["last_pass"].(map[string]any)["targets"].([]map[string]any)
+		if len(targets) != 2 {
+			t.Fatalf("targets len = %d (%#v), want 2 [account, user]", len(targets), targets)
+		}
+		if targets[0]["token_type"] != tokenTypeAccount || targets[0]["error"] == "" {
+			t.Fatalf("target[0] = %#v, want failed account target", targets[0])
+		}
+		if errStr, _ := targets[1]["error"].(string); targets[1]["token_type"] != tokenTypeUser || !strings.Contains(errStr, "429") {
+			t.Fatalf("target[1] = %#v, want rate-limited user target", targets[1])
+		}
+	})
+
+	t.Run("periodic_503_refresh_records_error_and_no_second_refresh_within_hour", func(t *testing.T) {
+		var apiCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiCalls.Add(1)
+			t.Errorf("unexpected Cloudflare API request %s %s", r.Method, r.URL.Path)
+			writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, clk, logs := newBackendWithLogs(t, srv.URL, oauth)
+		authorizeOAuth(t, b, storage)
+		storedBefore := storedRefreshToken(t, storage)
+
+		// Advance past both access-token expiry and tidyInterval.
+		clk.Advance(2 * time.Hour)
+		oauth.setRespond(func(url.Values) (int, string) {
+			return http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`
+		})
+
+		tick := func() {
+			t.Helper()
+			if _, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.RollbackOperation,
+				Storage:   storage,
+			}); err != nil {
+				t.Fatalf("periodic tick: %v", err)
+			}
+			waitForTidyDone(t, b)
+		}
+
+		before := snapshotPluginMetrics(t, b, storage)
+		tick()
+		afterFirst := snapshotPluginMetrics(t, b, storage)
+
+		if got := apiCalls.Load(); got != 0 {
+			t.Fatalf("Cloudflare API calls = %d, want 0", got)
+		}
+		if n := len(oauth.requests("refresh_token")); n != 1 {
+			t.Fatalf("refresh_token requests after first due tick = %d, want 1", n)
+		}
+		assertMetricDeltas(t, before, afterFirst, map[string]float64{
+			"openbao_cloudflare_tidy_runs_total{outcome=error}": 1,
+		})
+		if got := storedRefreshToken(t, storage); got != storedBefore {
+			t.Fatalf("stored refresh token = %q, want kept as %q", got, storedBefore)
+		}
+
+		status := readTidyStatus(t, b, storage)
+		lp, ok := status["last_pass"].(map[string]any)
+		if !ok {
+			t.Fatalf("last_pass = %#v, want non-nil map after failed periodic pass", status["last_pass"])
+		}
+		targets, _ := lp["targets"].([]map[string]any)
+		if len(targets) != 1 || targets[0]["token_type"] != tokenTypeAccount {
+			t.Fatalf("targets = %#v, want 1 account target", targets)
+		}
+		if errStr, _ := targets[0]["error"].(string); !strings.Contains(errStr, "503") {
+			t.Fatalf("target[0].error = %q, want error mentioning 503", errStr)
+		}
+		if !strings.Contains(logs.String(), "tidy target finished with error") {
+			t.Fatalf("expected warning log for failed tidy target, got logs:\n%s", logs.String())
+		}
+		assertNoLeaks(t, status, logs.String(), []string{
+			testAccountID, testOAuthClientSecret, storedBefore, "access-token-", "refresh-token-",
+		})
+
+		// Subsequent ticks within the hour must NOT trigger a second refresh or pass.
+		clk.Advance(time.Minute)
+		tick()
+		clk.Advance(time.Hour - 2*time.Minute)
+		tick()
+		if n := len(oauth.requests("refresh_token")); n != 1 {
+			t.Fatalf("refresh_token requests within the hour = %d, want 1 (no retry before next hour)", n)
+		}
+		afterWithinHour := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, afterFirst, afterWithinHour, map[string]float64{})
+
+		// Once a full hour has elapsed, the next periodic attempt runs.
+		clk.Advance(time.Minute)
+		tick()
+		if n := len(oauth.requests("refresh_token")); n != 2 {
+			t.Fatalf("refresh_token requests after full hour = %d, want 2", n)
+		}
+		afterNextHour := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, afterFirst, afterNextHour, map[string]float64{
+			"openbao_cloudflare_tidy_runs_total{outcome=error}": 1,
+		})
+	})
+
+	t.Run("manual_503_refresh_records_error_without_cloudflare_call", func(t *testing.T) {
+		var apiCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiCalls.Add(1)
+			t.Errorf("unexpected Cloudflare API request %s %s", r.Method, r.URL.Path)
+			writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, clk, logs := newBackendWithLogs(t, srv.URL, oauth)
+		authorizeOAuth(t, b, storage)
+		storedBefore := storedRefreshToken(t, storage)
+		clk.Advance(2 * time.Hour)
+		oauth.setRespond(func(url.Values) (int, string) {
+			return http.StatusServiceUnavailable, `busy`
+		})
+
+		before := snapshotPluginMetrics(t, b, storage)
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "tidy",
+			Storage:   storage,
+		})
+		if err != nil {
+			t.Fatalf("manual tidy on 503 refresh: %v", err)
+		}
+		assertTidyAcceptedResponse(t, resp)
+		waitForTidyDone(t, b)
+		after := snapshotPluginMetrics(t, b, storage)
+
+		if got := apiCalls.Load(); got != 0 {
+			t.Fatalf("Cloudflare API calls = %d, want 0", got)
+		}
+		if n := len(oauth.requests("refresh_token")); n != 1 {
+			t.Fatalf("refresh_token requests = %d, want 1", n)
+		}
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_tidy_runs_total{outcome=error}": 1,
+		})
+		status := readTidyStatus(t, b, storage)
+		targets := status["last_pass"].(map[string]any)["targets"].([]map[string]any)
+		if len(targets) != 1 || targets[0]["token_type"] != tokenTypeAccount {
+			t.Fatalf("targets = %#v, want 1 account target", targets)
+		}
+		if errStr, _ := targets[0]["error"].(string); !strings.Contains(errStr, "503") {
+			t.Fatalf("target[0].error = %q, want error mentioning 503", errStr)
+		}
+		assertNoLeaks(t, status, logs.String(), []string{
+			testAccountID, testOAuthClientSecret, storedBefore, "access-token-", "refresh-token-",
+		})
+	})
+
+	t.Run("disable_periodic_tidy_leaves_grant_alone_and_records_no_error", func(t *testing.T) {
+		var apiCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiCalls.Add(1)
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":[]}`)
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, clk, _ := newBackendWithLogs(t, srv.URL, oauth)
+		authorizeOAuth(t, b, storage)
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{"disable_periodic_tidy": true})
+
+		clk.Advance(2 * time.Hour)
+		oauth.setRespond(func(url.Values) (int, string) {
+			return http.StatusServiceUnavailable, `busy`
+		})
+
+		before := snapshotPluginMetrics(t, b, storage)
+		for range 2 {
+			if _, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.RollbackOperation,
+				Storage:   storage,
+			}); err != nil {
+				t.Fatalf("periodic tick with disable_periodic_tidy=true: %v", err)
+			}
+			waitForTidyDone(t, b)
+		}
+		after := snapshotPluginMetrics(t, b, storage)
+
+		if n := len(oauth.requests("refresh_token")); n != 0 {
+			t.Fatalf("refresh_token requests with disable_periodic_tidy=true = %d, want 0", n)
+		}
+		if got := apiCalls.Load(); got != 0 {
+			t.Fatalf("Cloudflare API calls = %d, want 0", got)
+		}
+		assertMetricDeltas(t, before, after, map[string]float64{})
+		if status := readTidyStatus(t, b, storage); status["last_pass"] != nil {
+			t.Fatalf("last_pass = %#v, want nil when periodic tidy is disabled", status["last_pass"])
 		}
 	})
 }
