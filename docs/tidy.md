@@ -20,6 +20,8 @@ A pass lists the tokens in each target, expired ones included, and deletes a tok
 
 A token with no `expires_on`, or with any other name prefix, is never deleted. The pass does not use the `status` field that Cloudflare reports.
 
+The pass lists every page for a target before deleting any of its tokens. If listing fails or reaches 1000 pages without finding the end, it deletes none for that target and records an error.
+
 The targets, in order, are:
 
 1. The config account, when it has an account ID and a usable account credential.
@@ -86,7 +88,7 @@ bao read cloudflare/tidy/status
 | `matched` | Tokens that met the three rules above. |
 | `deleted` | Matched tokens Cloudflare deleted. |
 | `already_gone` | Matched tokens Cloudflare no longer had (HTTP 404). |
-| `total_count` | Cloudflare's token count for the target. |
+| `total_count` | Cloudflare's most recent positive token count for the target, or `listed` if none was returned. |
 | `error` | Empty on success, otherwise the reason the target stopped. |
 
 Targets carry `token_type` and no account ID. Error text has request URLs, account IDs and parent tokens removed.
