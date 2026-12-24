@@ -13,9 +13,13 @@ import (
 const (
 	metricOutcomeSuccess         = "success"
 	metricOutcomeRateLimited     = "rate_limited"
+	metricOutcomeQuotaExhausted  = "quota_exhausted"
 	metricOutcomeError           = "error"
 	metricOutcomeNotFound        = "not_found"
 	metricOutcomeSkippedNoConfig = "skipped_no_config"
+	metricOutcomeInvalidGrant    = "invalid_grant"
+	metricOutcomeClientRefused   = "client_refused"
+	metricOutcomeUnavailable     = "unavailable"
 )
 
 var (
@@ -35,13 +39,14 @@ func defaultPluginMetrics() *pluginMetrics {
 type pluginMetrics struct {
 	gatherer prometheus.Gatherer
 
-	mintTotal        *prometheus.CounterVec
-	mintDuration     *prometheus.SummaryVec
-	revokeTotal      *prometheus.CounterVec
-	rotateRootTotal  *prometheus.CounterVec
-	tidyRunsTotal    *prometheus.CounterVec
-	tidyDeletedTotal *prometheus.CounterVec
-	buildInfo        *prometheus.GaugeVec
+	mintTotal         *prometheus.CounterVec
+	mintDuration      *prometheus.SummaryVec
+	revokeTotal       *prometheus.CounterVec
+	rotateRootTotal   *prometheus.CounterVec
+	tidyRunsTotal     *prometheus.CounterVec
+	tidyDeletedTotal  *prometheus.CounterVec
+	oauthRefreshTotal *prometheus.CounterVec
+	buildInfo         *prometheus.GaugeVec
 }
 
 func newPluginMetrics(reg *prometheus.Registry) *pluginMetrics {
@@ -106,6 +111,15 @@ func newPluginMetrics(reg *prometheus.Registry) *pluginMetrics {
 			},
 			[]string{"token_type"},
 		),
+		oauthRefreshTotal: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: "openbao",
+				Subsystem: "cloudflare",
+				Name:      "oauth_refresh_total",
+				Help:      "Total number of Cloudflare OAuth access token refresh attempts.",
+			},
+			[]string{"outcome"},
+		),
 		buildInfo: prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Namespace: "openbao",
@@ -126,6 +140,7 @@ func newPluginMetrics(reg *prometheus.Registry) *pluginMetrics {
 		m.rotateRootTotal,
 		m.tidyRunsTotal,
 		m.tidyDeletedTotal,
+		m.oauthRefreshTotal,
 		m.buildInfo,
 	}
 	for _, c := range toRegister {
@@ -142,10 +157,11 @@ func newPluginMetrics(reg *prometheus.Registry) *pluginMetrics {
 // every metric family is emitted on the first scrape before traffic arrives.
 func (m *pluginMetrics) initKnownLabels() {
 	tokenTypes := []string{tokenTypeAccount, tokenTypeUser}
-	mintOutcomes := []string{metricOutcomeSuccess, metricOutcomeRateLimited, metricOutcomeError}
+	mintOutcomes := []string{metricOutcomeSuccess, metricOutcomeRateLimited, metricOutcomeQuotaExhausted, metricOutcomeError}
 	revokeOutcomes := []string{metricOutcomeSuccess, metricOutcomeNotFound, metricOutcomeSkippedNoConfig, metricOutcomeRateLimited, metricOutcomeError}
 	rotateOutcomes := []string{metricOutcomeSuccess, metricOutcomeRateLimited, metricOutcomeError}
 	tidyOutcomes := []string{metricOutcomeSuccess, metricOutcomeRateLimited, metricOutcomeError}
+	oauthRefreshOutcomes := []string{metricOutcomeSuccess, metricOutcomeInvalidGrant, metricOutcomeClientRefused, metricOutcomeUnavailable}
 
 	for _, tt := range tokenTypes {
 		for _, out := range mintOutcomes {
@@ -162,6 +178,9 @@ func (m *pluginMetrics) initKnownLabels() {
 	}
 	for _, out := range tidyOutcomes {
 		m.tidyRunsTotal.WithLabelValues(out)
+	}
+	for _, out := range oauthRefreshOutcomes {
+		m.oauthRefreshTotal.WithLabelValues(out)
 	}
 	m.buildInfo.WithLabelValues(PluginVersion, BuildRevision, runtime.Version()).Set(1)
 }
@@ -202,6 +221,13 @@ func (m *pluginMetrics) incTidyDeleted(tokenType string, count int) {
 		return
 	}
 	m.tidyDeletedTotal.WithLabelValues(tokenType).Add(float64(count))
+}
+
+func (m *pluginMetrics) incOAuthRefresh(outcome string) {
+	if m == nil {
+		return
+	}
+	m.oauthRefreshTotal.WithLabelValues(outcome).Inc()
 }
 
 func isRateLimitedError(err error) bool {

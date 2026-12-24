@@ -258,6 +258,11 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 		return "", errOAuthNotAuthorized
 	}
 
+	outcome := metricOutcomeUnavailable
+	defer func() {
+		b.metrics.incOAuthRefresh(outcome)
+	}()
+
 	tr, err := b.oauthTokenRequest(ctx, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {grant.RefreshToken},
@@ -273,6 +278,7 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 		}
 		b.oauthAccess, b.oauthAccessExpiry = "", time.Time{}
 		if refused.Code == "invalid_grant" {
+			outcome = metricOutcomeInvalidGrant
 			// The grant is gone at Cloudflare. Drop the dead refresh token so
 			// config reads report oauth_authorized=false.
 			if delErr := s.Delete(ctx, oauthTokenStoragePath); delErr != nil {
@@ -281,6 +287,7 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 			b.Logger().Error("the oauth grant is no longer valid; write to config/oauth/start and approve the consent again")
 			return "", errOAuthNotAuthorized
 		}
+		outcome = metricOutcomeClientRefused
 		b.Logger().Error("the oauth token endpoint refused the refresh; check the oauth client settings", "error_class", refused.Code, "status", refused.StatusCode)
 		return "", fmt.Errorf("%w (%w)", errOAuthNotAuthorized, errOAuthClientRefused)
 	}
@@ -298,6 +305,7 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 	}
 
 	b.cacheOAuthAccessLocked(tr, now)
+	outcome = metricOutcomeSuccess
 	b.Logger().Info("refreshed the oauth access token", "expires_in_seconds", tr.ExpiresIn, "refresh_token_rotated", rotated)
 	return tr.AccessToken, nil
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"slices"
 	"sort"
@@ -164,7 +165,7 @@ func TestMetricsEndpointFormatFamiliesAndRedaction(t *testing.T) {
 
 	b, storage := newTestBackendWithAPI(t, srv.URL)
 
-	// Fresh backend before any operations must already emit all 7 families + go/process metrics.
+	// Fresh backend before any operations must already emit all 8 families + go/process metrics.
 	status, contentType, body := scrapeMetricsRaw(t, b, storage)
 	if status != http.StatusOK {
 		t.Fatalf("HTTP status = %d, want 200", status)
@@ -182,11 +183,30 @@ func TestMetricsEndpointFormatFamiliesAndRedaction(t *testing.T) {
 		"openbao_cloudflare_rotate_root_total",
 		"openbao_cloudflare_tidy_runs_total",
 		"openbao_cloudflare_tidy_deleted_total",
+		"openbao_cloudflare_oauth_refresh_total",
 		"openbao_cloudflare_build_info",
 	}
 	for _, fam := range expectedFamilies {
 		if _, ok := mfs[fam]; !ok {
 			t.Fatalf("fresh GET metrics missing family %q", fam)
+		}
+	}
+
+	freshSnap := snapshotPluginMetrics(t, b, storage)
+	for _, k := range []string{
+		"openbao_cloudflare_mint_total{outcome=quota_exhausted,token_type=account}",
+		"openbao_cloudflare_mint_total{outcome=quota_exhausted,token_type=user}",
+		"openbao_cloudflare_oauth_refresh_total{outcome=success}",
+		"openbao_cloudflare_oauth_refresh_total{outcome=invalid_grant}",
+		"openbao_cloudflare_oauth_refresh_total{outcome=client_refused}",
+		"openbao_cloudflare_oauth_refresh_total{outcome=unavailable}",
+	} {
+		val, ok := freshSnap[k]
+		if !ok {
+			t.Fatalf("fresh GET metrics missing pre-created series %q", k)
+		}
+		if val != 0 {
+			t.Fatalf("fresh GET metrics series %q = %v, want 0", k, val)
 		}
 	}
 
@@ -285,6 +305,7 @@ func TestMetricsOutcomeTableCreds(t *testing.T) {
 		permStatus    = http.StatusOK
 		permBody      = `{"success":true,"result":[{"id":"pg-1","name":"Workers Scripts Write"}]}`
 		retryAfterHdr = ""
+		tokenCount    = 0
 	)
 	setResp := func(cStatus int, cBody string, pStatus int, pBody string, retryAfter string) {
 		mu.Lock()
@@ -295,10 +316,15 @@ func TestMetricsOutcomeTableCreds(t *testing.T) {
 		permBody = pBody
 		retryAfterHdr = retryAfter
 	}
+	setTokenCount := func(n int) {
+		mu.Lock()
+		defer mu.Unlock()
+		tokenCount = n
+	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		cs, cb, ps, pb, ra := createStatus, createBody, permStatus, permBody, retryAfterHdr
+		cs, cb, ps, pb, ra, tc := createStatus, createBody, permStatus, permBody, retryAfterHdr, tokenCount
 		mu.Unlock()
 		switch {
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/permission_groups"):
@@ -307,7 +333,7 @@ func TestMetricsOutcomeTableCreds(t *testing.T) {
 			}
 			writeEnvelope(w, ps, pb)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens"):
-			writeTokenCountEnvelope(w, 0)
+			writeTokenCountEnvelope(w, tc)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens"):
 			if ra != "" && cs == http.StatusTooManyRequests {
 				w.Header().Set("Retry-After", ra)
@@ -422,7 +448,41 @@ func TestMetricsOutcomeTableCreds(t *testing.T) {
 		"openbao_cloudflare_mint_total{outcome=error,token_type=account}": 1,
 	})
 
-	// 8. Creds error due to missing user parent credential -> mint_total{user,error} +1.
+	// 8. Creds at account token safety budget -> mint_total{account,quota_exhausted} +1, 0 to error.
+	setResp(http.StatusOK, createBody, http.StatusOK, permBody, "")
+	setTokenCount(accountTokenSafetyBudget)
+	before = after
+	_, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.ReadOperation,
+		Path:      "creds/acct-role",
+		Storage:   storage,
+	})
+	if err == nil {
+		t.Fatal("expected 429 safety budget error on account creds")
+	}
+	after = snapshotPluginMetrics(t, b, storage)
+	assertMetricDeltas(t, before, after, map[string]float64{
+		"openbao_cloudflare_mint_total{outcome=quota_exhausted,token_type=account}": 1,
+	})
+
+	// 9. Creds at user token safety budget -> mint_total{user,quota_exhausted} +1, 0 to error.
+	setTokenCount(userTokenSafetyBudget)
+	before = after
+	_, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.ReadOperation,
+		Path:      "creds/user-role",
+		Storage:   storage,
+	})
+	if err == nil {
+		t.Fatal("expected 429 safety budget error on user creds")
+	}
+	after = snapshotPluginMetrics(t, b, storage)
+	assertMetricDeltas(t, before, after, map[string]float64{
+		"openbao_cloudflare_mint_total{outcome=quota_exhausted,token_type=user}": 1,
+	})
+	setTokenCount(0)
+
+	// 10. Creds error due to missing user parent credential -> mint_total{user,error} +1.
 	// Delete the config so the user-token mint fails for want of parent credentials.
 	if _, err := b.HandleRequest(ctx, &logical.Request{
 		Operation: logical.DeleteOperation,
@@ -922,4 +982,195 @@ func TestNewBackendNilMetricsFallback(t *testing.T) {
 	if status != http.StatusOK || len(body) == 0 {
 		t.Fatalf("unexpected metrics response: status=%d len=%d", status, len(body))
 	}
+}
+
+func TestMetricsOutcomeTableOAuthRefresh(t *testing.T) {
+	setupAuthorized := func(t *testing.T) (*fakeOAuthServer, *oauthMintAPI, *cloudflareBackend, logical.Storage, *fakeClock) {
+		t.Helper()
+		oauth := newFakeOAuthServer(t)
+		api := newOAuthMintAPI(t)
+		b, storage, clk := newOAuthTestBackend(t, api.srv.URL, oauth)
+		authorizeOAuth(t, b, storage)
+		writeOAuthTestRole(t, b, storage)
+		return oauth, api, b, storage, clk
+	}
+
+	t.Run("first_code_exchange_not_counted", func(t *testing.T) {
+		oauth := newFakeOAuthServer(t)
+		api := newOAuthMintAPI(t)
+		b, storage, _ := newOAuthTestBackend(t, api.srv.URL, oauth)
+
+		before := snapshotPluginMetrics(t, b, storage)
+		authorizeOAuth(t, b, storage)
+		after := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, before, after, map[string]float64{})
+	})
+
+	t.Run("cached_token_not_counted", func(t *testing.T) {
+		_, _, b, storage, _ := setupAuthorized(t)
+		ctx := context.Background()
+
+		before := snapshotPluginMetrics(t, b, storage)
+		mustCreds(t, ctx, b, storage, "r")
+		after := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_mint_total{outcome=success,token_type=account}":  1,
+			"openbao_cloudflare_mint_duration_seconds{token_type=account}_count": 1,
+		})
+	})
+
+	t.Run("missing_grant_not_counted", func(t *testing.T) {
+		oauth := newFakeOAuthServer(t)
+		api := newOAuthMintAPI(t)
+		b, storage, _ := newOAuthTestBackend(t, api.srv.URL, oauth)
+		ctx := context.Background()
+		mustWrite(t, ctx, b, storage, "config", oauthConfigData())
+		writeOAuthTestRole(t, b, storage)
+
+		before := snapshotPluginMetrics(t, b, storage)
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+		})
+		if err != nil || resp == nil || !resp.IsError() {
+			t.Fatalf("expected error response for missing grant, got resp=%v err=%v", resp, err)
+		}
+		after := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_mint_total{outcome=error,token_type=account}": 1,
+		})
+	})
+
+	t.Run("cancelled_waiter_not_counted", func(t *testing.T) {
+		_, _, b, storage, clk := setupAuthorized(t)
+		clk.Advance(2 * time.Hour)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		before := snapshotPluginMetrics(t, b, storage)
+		done := make(chan struct{})
+		b.oauthMu.Lock()
+		go func() {
+			defer close(done)
+			_, _ = b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/r",
+				Storage:   storage,
+			})
+		}()
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+		b.oauthMu.Unlock()
+		<-done
+
+		after := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_mint_total{outcome=error,token_type=account}": 1,
+		})
+	})
+
+	t.Run("success", func(t *testing.T) {
+		_, _, b, storage, clk := setupAuthorized(t)
+		clk.Advance(2 * time.Hour)
+
+		before := snapshotPluginMetrics(t, b, storage)
+		mustCreds(t, context.Background(), b, storage, "r")
+		after := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_oauth_refresh_total{outcome=success}":            1,
+			"openbao_cloudflare_mint_total{outcome=success,token_type=account}":  1,
+			"openbao_cloudflare_mint_duration_seconds{token_type=account}_count": 1,
+		})
+	})
+
+	t.Run("invalid_grant", func(t *testing.T) {
+		oauth, _, b, storage, clk := setupAuthorized(t)
+		clk.Advance(2 * time.Hour)
+		oauth.setRespond(func(url.Values) (int, string) {
+			return http.StatusBadRequest, `{"error":"invalid_grant"}`
+		})
+
+		before := snapshotPluginMetrics(t, b, storage)
+		resp, err := b.HandleRequest(context.Background(), &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+		})
+		if err != nil || resp == nil || !resp.IsError() {
+			t.Fatalf("expected error response for invalid_grant, got resp=%v err=%v", resp, err)
+		}
+		after := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_oauth_refresh_total{outcome=invalid_grant}":   1,
+			"openbao_cloudflare_mint_total{outcome=error,token_type=account}": 1,
+		})
+	})
+
+	t.Run("client_refused", func(t *testing.T) {
+		oauth, _, b, storage, clk := setupAuthorized(t)
+		clk.Advance(2 * time.Hour)
+		oauth.setRespond(func(url.Values) (int, string) {
+			return http.StatusUnauthorized, `{"error":"invalid_client"}`
+		})
+
+		before := snapshotPluginMetrics(t, b, storage)
+		resp, err := b.HandleRequest(context.Background(), &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+		})
+		if err != nil || resp == nil || !resp.IsError() {
+			t.Fatalf("expected error response for client_refused, got resp=%v err=%v", resp, err)
+		}
+		after := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_oauth_refresh_total{outcome=client_refused}":  1,
+			"openbao_cloudflare_mint_total{outcome=error,token_type=account}": 1,
+		})
+	})
+
+	t.Run("unavailable_server_error", func(t *testing.T) {
+		oauth, _, b, storage, clk := setupAuthorized(t)
+		clk.Advance(2 * time.Hour)
+		oauth.setRespond(func(url.Values) (int, string) {
+			return http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`
+		})
+
+		before := snapshotPluginMetrics(t, b, storage)
+		_, err := b.HandleRequest(context.Background(), &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+		})
+		if err == nil {
+			t.Fatal("expected error for unavailable token endpoint")
+		}
+		after := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_oauth_refresh_total{outcome=unavailable}":     1,
+			"openbao_cloudflare_mint_total{outcome=error,token_type=account}": 1,
+		})
+	})
+
+	t.Run("unavailable_persist_failure", func(t *testing.T) {
+		_, _, b, storage, clk := setupAuthorized(t)
+		clk.Advance(2 * time.Hour)
+
+		before := snapshotPluginMetrics(t, b, storage)
+		_, err := b.HandleRequest(context.Background(), &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   &failingStorage{Storage: storage, failPutPrefix: "oauth/"},
+		})
+		if err == nil {
+			t.Fatal("expected error when persisting rotated refresh token fails")
+		}
+		after := snapshotPluginMetrics(t, b, storage)
+		assertMetricDeltas(t, before, after, map[string]float64{
+			"openbao_cloudflare_oauth_refresh_total{outcome=unavailable}":     1,
+			"openbao_cloudflare_mint_total{outcome=error,token_type=account}": 1,
+		})
+	})
 }
