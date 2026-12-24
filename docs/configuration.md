@@ -29,6 +29,7 @@ bao write cloudflare/config \
 | `ttl` | duration | `1h` | Default lease TTL for minted tokens. It must not exceed `max_ttl`. |
 | `max_ttl` | duration | `24h` | Maximum lease TTL for minted tokens. It also sets the Cloudflare `expires_on` backstop (`max_ttl` plus 5 minutes). |
 | `disable_periodic_tidy` | bool | `false` | Turns off the hourly background tidy pass. Writes to `tidy` still run. See [Token tidying](tidy.md). |
+| `verify_connection` | bool | `false` | When `true`, sends one page-1 token listing request to Cloudflare for each static parent token in the merged configuration before saving. Never stored and never returned on read. |
 
 Durations accept a number of seconds or a string such as `30m`. The `oauth_*` fields are described in [OAuth mode](oauth-mode.md).
 
@@ -42,6 +43,24 @@ Other rules:
 - `cloudflare_account_id` must be 32 lowercase hex characters, or the write fails with `account_id must be a 32-character hex Cloudflare account ID`.
 - `ttl` greater than `max_ttl` fails with `ttl cannot exceed max_ttl`.
 - `ttl` and `max_ttl` take their defaults only when the config is first created. A later write changes only the fields you send.
+
+### Verify credentials on write
+
+Set `verify_connection=true` on a write to check each static parent token in the merged configuration before saving:
+
+```sh
+bao write cloudflare/config \
+    cloudflare_account_id="<account-id>" \
+    cloudflare_api_token="<account-parent-token>" \
+    verify_connection=true
+```
+
+The check makes one page-1 token listing call per static parent token (`GET /accounts/<id>/tokens` for the `account` context and `GET /user/tokens` for the `user` context). It proves that each token authenticates and can list tokens, not that it can mint tokens.
+
+- If a check fails, the error names the failing context (`account` or `user`), nothing is stored and any existing OAuth grant stays unchanged.
+- In [OAuth mode](oauth-mode.md), `verify_connection` skips the `account` context with a warning because there is no static account parent token; a configured `cloudflare_user_api_token` is still checked.
+- If another write or root rotation changes stored credentials or `cloudflare_account_id` while the check is in flight, the write fails with HTTP 409 and stores nothing.
+- `verify_connection` is never stored and never appears in `bao read cloudflare/config`.
 
 ### Unknown fields
 

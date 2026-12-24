@@ -44,6 +44,9 @@ Every write operation rejects parameters outside the path's schema with HTTP 400
 | `ttl` | duration | `1h` |
 | `max_ttl` | duration | `24h` |
 | `disable_periodic_tidy` | bool | `false` |
+| `verify_connection` | bool | `false` |
+
+`verify_connection` is a write-only preflight check: it is never stored and never appears on read. It proves each static parent token can list tokens, not that it can mint. See [Verify credentials on write](../configuration.md#verify-credentials-on-write).
 
 ### `config/rotate-root`
 
