@@ -11,9 +11,23 @@ facts is edited here; changes to the rest go to that repository.
 ## This repository
 
 <!-- vended:repo-facts:begin -->
-A maintainer replaces this paragraph with what a contributor needs to know about this repository
-in particular: the tools and versions `just setup` expects to find, anything slow or costly that
-`just check` runs (and whether pull request CI runs it instead), and where the docs live.
+This module uses the Go toolchain pinned in `go.mod` and requires CGO for race-detector tests.
+Run `just setup` to download Go module dependencies and install the pinned lint and
+vulnerability tools (`golangci-lint`, `deadcode`, and `govulncheck`) into `.tools/`.
+
+`just check` runs formatting verification (`just fmt-check`), static analysis across default,
+integration, and acceptance build tags (`just lint`), the HashiCorp Vault SDK import guard
+(`just verify-no-vault-sdk`), vulnerability scanning (`just audit`), and the race-enabled unit
+test suite (`just test`). Pull request CI runs `just check`, `just image`, and
+`just test-integration`. Building the container image with `just image` requires a Docker
+daemon with Buildx for `linux/amd64` cross-compilation. `just test-integration` downloads and
+checksum-verifies the OpenBao binary pinned in `justfile` into `.tools/` before running the
+integration suite against a local server. Live acceptance tests (`-tags acceptance` with
+`OPENBAO_ACC=1`) require real Cloudflare credentials and do not run in CI; `just lint` compiles
+them statically instead.
+
+User and operator documentation lives under `docs/` and is configured in `docs.toml` for the
+external `m7kni.io` site build.
 <!-- vended:repo-facts:end -->
 
 ## Get set up
