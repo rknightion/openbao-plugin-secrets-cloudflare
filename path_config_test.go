@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1144,6 +1145,218 @@ func TestConfigVerifyConnection(t *testing.T) {
 		}
 		if cfg.TTL != 300*time.Second || !cfg.DisablePeriodicTidy {
 			t.Fatalf("concurrent non-credential update was lost on re-merge: TTL=%v DisablePeriodicTidy=%v", cfg.TTL, cfg.DisablePeriodicTidy)
+		}
+	})
+}
+
+func TestConfigAllowedPermissionGroups(t *testing.T) {
+	const (
+		pgA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		pgB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		pgC = "cccccccccccccccccccccccccccccccc"
+	)
+
+	readAllowList := func(t *testing.T, ctx context.Context, b logical.Backend, storage logical.Storage) []string {
+		t.Helper()
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "config",
+			Storage:   storage,
+		})
+		if err != nil || resp == nil {
+			t.Fatalf("read config: err=%v resp=%v", err, resp)
+		}
+		got, ok := resp.Data["allowed_permission_groups"].([]string)
+		if !ok {
+			t.Fatalf("allowed_permission_groups = %#v (%T), want []string", resp.Data["allowed_permission_groups"], resp.Data["allowed_permission_groups"])
+		}
+		return got
+	}
+
+	t.Run("default_empty_normalize_dedup_preserve_and_clear", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage := newTestBackend(t)
+
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+			"cloudflare_account_id": testAccountID,
+			"cloudflare_api_token":  "parent-token",
+		})
+		if got := readAllowList(t, ctx, b, storage); len(got) != 0 {
+			t.Fatalf("default allowed_permission_groups = %v, want empty", got)
+		}
+
+		// Comma-separated input with surrounding whitespace and duplicates is trimmed and deduplicated in order.
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"allowed_permission_groups": " " + pgA + " , " + pgB + " , " + pgA + " ",
+			},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("update comma list: err=%v resp=%v", err, resp)
+		}
+		if got, want := readAllowList(t, ctx, b, storage), []string{pgA, pgB}; !slices.Equal(got, want) {
+			t.Fatalf("after comma update: got %v, want %v", got, want)
+		}
+
+		// Slice input with duplicates preserves first-seen order.
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"allowed_permission_groups": []string{pgC, pgA, pgC},
+			},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("update slice list: err=%v resp=%v", err, resp)
+		}
+		if got, want := readAllowList(t, ctx, b, storage), []string{pgC, pgA}; !slices.Equal(got, want) {
+			t.Fatalf("after slice update: got %v, want %v", got, want)
+		}
+
+		// Partial update of unrelated field preserves allowed_permission_groups.
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data:      map[string]interface{}{"ttl": 120},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("partial ttl update: err=%v resp=%v", err, resp)
+		}
+		if got, want := readAllowList(t, ctx, b, storage), []string{pgC, pgA}; !slices.Equal(got, want) {
+			t.Fatalf("after unrelated partial update: got %v, want %v", got, want)
+		}
+
+		// Explicit clear with empty slice ([]string{}), JSON empty array ([]interface{}{}), and empty string ("").
+		for _, tc := range []struct {
+			name  string
+			value interface{}
+		}{
+			{name: "empty_string_slice", value: []string{}},
+			{name: "empty_json_array", value: []interface{}{}},
+			{name: "empty_string", value: ""},
+		} {
+			t.Run("clear_with_"+tc.name, func(t *testing.T) {
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.UpdateOperation,
+					Path:      "config",
+					Storage:   storage,
+					Data:      map[string]interface{}{"allowed_permission_groups": []string{pgA}},
+				})
+				if err != nil || (resp != nil && resp.IsError()) {
+					t.Fatalf("set before clear: err=%v resp=%v", err, resp)
+				}
+
+				resp, err = b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.UpdateOperation,
+					Path:      "config",
+					Storage:   storage,
+					Data:      map[string]interface{}{"allowed_permission_groups": tc.value},
+				})
+				if err != nil || (resp != nil && resp.IsError()) {
+					t.Fatalf("clear with %s: err=%v resp=%v", tc.name, err, resp)
+				}
+				if got := readAllowList(t, ctx, b, storage); len(got) != 0 {
+					t.Fatalf("after clear with %s: got %v, want empty", tc.name, got)
+				}
+				entry, err := storage.Get(ctx, configStoragePath)
+				if err != nil || entry == nil {
+					t.Fatalf("storage get: err=%v entry=%v", err, entry)
+				}
+				if strings.Contains(string(entry.Value), "allowed_permission_groups") {
+					t.Fatalf("cleared allowed_permission_groups still present in stored JSON: %s", entry.Value)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_blank_or_whitespace_only_ids", func(t *testing.T) {
+		badInputs := []struct {
+			name  string
+			value interface{}
+		}{
+			{name: "single_empty_slice_elem", value: []string{""}},
+			{name: "single_whitespace_slice_elem", value: []string{"   "}},
+			{name: "tab_newline_slice_elem", value: []string{"\t\n"}},
+			{name: "mixed_empty_slice_elem", value: []string{pgA, ""}},
+			{name: "mixed_whitespace_slice_elem", value: []string{pgA, "   "}},
+			{name: "mixed_empty_json_elem", value: []interface{}{pgA, ""}},
+			{name: "whitespace_only_string", value: "   "},
+			{name: "trailing_comma", value: pgA + ","},
+			{name: "leading_comma", value: "," + pgA},
+			{name: "double_comma", value: pgA + ",," + pgB},
+			{name: "comma_only", value: ","},
+		}
+
+		for _, tc := range badInputs {
+			t.Run("create_"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				b, storage := newTestBackend(t)
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.CreateOperation,
+					Path:      "config",
+					Storage:   storage,
+					Data: map[string]interface{}{
+						"cloudflare_account_id":     testAccountID,
+						"cloudflare_api_token":      "parent-token",
+						"allowed_permission_groups": tc.value,
+					},
+				})
+				if err != nil {
+					t.Fatalf("unexpected hard error: %v", err)
+				}
+				if resp == nil || !resp.IsError() {
+					t.Fatalf("expected error response for %s, got %#v", tc.name, resp)
+				}
+			})
+
+			t.Run("update_"+tc.name+"_preserves_existing", func(t *testing.T) {
+				ctx := context.Background()
+				b, storage := newTestBackend(t)
+				mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+					"cloudflare_account_id":     testAccountID,
+					"cloudflare_api_token":      "parent-token",
+					"allowed_permission_groups": []string{pgA},
+				})
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.UpdateOperation,
+					Path:      "config",
+					Storage:   storage,
+					Data: map[string]interface{}{
+						"allowed_permission_groups": tc.value,
+					},
+				})
+				if err != nil {
+					t.Fatalf("unexpected hard error: %v", err)
+				}
+				if resp == nil || !resp.IsError() {
+					t.Fatalf("expected error response for %s, got %#v", tc.name, resp)
+				}
+				if got, want := readAllowList(t, ctx, b, storage), []string{pgA}; !slices.Equal(got, want) {
+					t.Fatalf("invalid update mutated stored list: got %v, want %v", got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("legacy_stored_config_without_field_reads_empty_slice", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage := newTestBackend(t)
+
+		legacyJSON := `{"cloudflare_account_id":"` + testAccountID + `","cloudflare_api_token":"parent-token","ttl":3600000000000,"max_ttl":86400000000000}`
+		if err := storage.Put(ctx, &logical.StorageEntry{
+			Key:   configStoragePath,
+			Value: []byte(legacyJSON),
+		}); err != nil {
+			t.Fatalf("put legacy config: %v", err)
+		}
+
+		if got := readAllowList(t, ctx, b, storage); len(got) != 0 {
+			t.Fatalf("legacy config allowed_permission_groups = %v, want empty", got)
 		}
 	})
 }

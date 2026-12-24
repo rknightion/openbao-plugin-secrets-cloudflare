@@ -181,6 +181,9 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 	if err := resolvePermissionGroups(policies, groups); err != nil {
 		return logical.ErrorResponse(err.Error()), nil
 	}
+	if err := enforceAllowedPermissionGroups(policies, config.AllowedPermissionGroups); err != nil {
+		return logical.ErrorResponse(err.Error()), nil
+	}
 
 	// Cloudflare-side expiry backstop in case Vault never revokes. A buffer is
 	// added on top of max_ttl so the Cloudflare token always outlives the Vault
@@ -406,4 +409,42 @@ func resolvePermissionGroups(policies []policy, all []permissionGroup) error {
 		}
 	}
 	return nil
+}
+
+// enforceAllowedPermissionGroups verifies that every resolved permission group
+// ID across all policies is present in the mount's allowed_permission_groups
+// list. An empty list means no limit.
+func enforceAllowedPermissionGroups(policies []policy, allowed []string) error {
+	if len(allowed) == 0 {
+		return nil
+	}
+	allowSet := make(map[string]struct{}, len(allowed))
+	for _, id := range allowed {
+		allowSet[id] = struct{}{}
+	}
+	var disallowed []string
+	seen := make(map[string]struct{})
+	for i := range policies {
+		for _, pg := range policies[i].PermissionGroups {
+			if _, ok := allowSet[pg.ID]; ok {
+				continue
+			}
+			if _, dup := seen[pg.ID]; dup {
+				continue
+			}
+			seen[pg.ID] = struct{}{}
+			disallowed = append(disallowed, pg.ID)
+		}
+	}
+	if len(disallowed) == 0 {
+		return nil
+	}
+	if len(disallowed) == 1 {
+		return fmt.Errorf("permission group %q is not in allowed_permission_groups", disallowed[0])
+	}
+	quoted := make([]string, len(disallowed))
+	for i, id := range disallowed {
+		quoted[i] = fmt.Sprintf("%q", id)
+	}
+	return fmt.Errorf("permission groups %s are not in allowed_permission_groups", strings.Join(quoted, ", "))
 }

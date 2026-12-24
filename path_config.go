@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
@@ -42,6 +43,10 @@ type cloudflareConfig struct {
 	MaxTTL              time.Duration `json:"max_ttl"`
 	DisablePeriodicTidy bool          `json:"disable_periodic_tidy"`
 
+	// AllowedPermissionGroups, when non-empty, restricts minted tokens on this
+	// mount to permission group IDs present in this list. Empty means no limit.
+	AllowedPermissionGroups []string `json:"allowed_permission_groups,omitempty"`
+
 	// The OAuth fields are omitted when empty, so a config that never used
 	// OAuth mode is stored exactly as before.
 	OAuthClientID     string   `json:"oauth_client_id,omitempty"`
@@ -62,7 +67,32 @@ func (c *cloudflareConfig) clone() *cloudflareConfig {
 	}
 	cp := *c
 	cp.OAuthScopes = slices.Clone(c.OAuthScopes)
+	cp.AllowedPermissionGroups = slices.Clone(c.AllowedPermissionGroups)
 	return &cp
+}
+
+// normalizeAllowedPermissionGroups trims, validates, and deduplicates the
+// mount's permission group allow-list while preserving first-seen order. An
+// empty input returns nil (no limit). Blank or whitespace-only entries are
+// rejected so typos or trailing commas cannot silently weaken the list.
+func normalizeAllowedPermissionGroups(ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, errors.New("allowed_permission_groups must not contain blank permission group IDs")
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 type verifyTarget struct {
@@ -157,6 +187,13 @@ func pathConfig(b *cloudflareBackend) *framework.Path {
 				Type:        framework.TypeBool,
 				Description: "Disable the periodic hourly tidy pass that deletes expired obao- tokens. Manual writes to tidy still run. Defaults to false.",
 			},
+			"allowed_permission_groups": {
+				Type:        framework.TypeCommaStringSlice,
+				Description: "Optional allow list of Cloudflare permission group IDs that roles on this mount may mint. Enforced at mint time after permission group names resolve to IDs. Empty or unset means no limit. Limits permissions only, not which zones or resources a role targets.",
+				DisplayAttrs: &framework.DisplayAttributes{
+					Name: "Allowed Permission Groups",
+				},
+			},
 			"verify_connection": {
 				Type:        framework.TypeBool,
 				Description: "When true, verify each configured static parent token with a page-1 token listing call to Cloudflare before storing. Never stored; proves the token can list tokens, not that it can mint. Defaults to false.",
@@ -199,6 +236,10 @@ func (b *cloudflareBackend) pathConfigRead(ctx context.Context, req *logical.Req
 	if scopes == nil {
 		scopes = []string{}
 	}
+	allowedPermissionGroups := config.AllowedPermissionGroups
+	if allowedPermissionGroups == nil {
+		allowedPermissionGroups = []string{}
+	}
 
 	return &logical.Response{
 		Data: map[string]interface{}{
@@ -208,6 +249,7 @@ func (b *cloudflareBackend) pathConfigRead(ctx context.Context, req *logical.Req
 			"ttl":                       int64(config.TTL.Seconds()),
 			"max_ttl":                   int64(config.MaxTTL.Seconds()),
 			"disable_periodic_tidy":     config.DisablePeriodicTidy,
+			"allowed_permission_groups": allowedPermissionGroups,
 			"oauth_client_id":           config.OAuthClientID,
 			"oauth_client_secret":       maskToken(config.OAuthClientSecret),
 			"oauth_redirect_uri":        config.OAuthRedirectURI,
@@ -270,6 +312,13 @@ func mergeAndValidateConfig(existing *cloudflareConfig, createOperation bool, d 
 	}
 	if v, ok := d.GetOk("disable_periodic_tidy"); ok {
 		config.DisablePeriodicTidy = v.(bool)
+	}
+	if v, ok := d.GetOk("allowed_permission_groups"); ok {
+		normalized, err := normalizeAllowedPermissionGroups(v.([]string))
+		if err != nil {
+			return nil, logical.ErrorResponse(err.Error()), nil
+		}
+		config.AllowedPermissionGroups = normalized
 	}
 	if config.MaxTTL > 0 && config.TTL > config.MaxTTL {
 		return nil, logical.ErrorResponse("ttl cannot exceed max_ttl"), nil
