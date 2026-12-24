@@ -1105,6 +1105,15 @@ func TestTidyErrorScrubbing(t *testing.T) {
 	if strings.Contains(strings.ToLower(scrubbed), strings.ToLower(acctID)) || strings.Contains(scrubbed, "api.cloudflare.com") {
 		t.Fatalf("tidyErrorString with nil urlErr.Err leaked URL/account_id: %q", scrubbed)
 	}
+
+	const clientSecret = "oauth-client-secret-value-9999"
+	oauthErr := fmt.Errorf("oauth refresh failed for account %s (%s) with secret %s", acctID, strings.ToUpper(acctID), clientSecret)
+	scrubbedOAuth := tidyOAuthErrorString(oauthErr, tidyTarget{
+		scope: tokenScope{Type: tokenTypeAccount, AccountID: acctID},
+	}, clientSecret)
+	if strings.Contains(strings.ToLower(scrubbedOAuth), strings.ToLower(acctID)) || strings.Contains(scrubbedOAuth, clientSecret) {
+		t.Fatalf("tidyOAuthErrorString leaked account_id or client_secret: %q", scrubbedOAuth)
+	}
 }
 
 // TestTidyPaginationFallbackUsesResultInfoPerPage verifies that when
@@ -1231,8 +1240,9 @@ func TestTidyClosedPreventsNewPass(t *testing.T) {
 }
 
 // TestTidyOAuthMode verifies a tidy pass in OAuth mode authenticates with the
-// grant's access token, keeps that token out of tidy/status, and has no
-// account target when there is no grant.
+// grant's access token, keeps that token out of tidy/status, and records a
+// failed account target when no access token can be obtained while still
+// running any user target.
 func TestTidyOAuthMode(t *testing.T) {
 	ctx := context.Background()
 	runTidy := func(t *testing.T, b *cloudflareBackend, storage logical.Storage) map[string]any {
@@ -1349,9 +1359,15 @@ func TestTidyOAuthMode(t *testing.T) {
 	})
 
 	t.Run("refresh_failure_does_not_block_the_user_context", func(t *testing.T) {
-		// A token endpoint outage says nothing about the user parent token,
-		// whose tokens must still be tidied.
+		// A token endpoint outage records a failed account target without
+		// calling Cloudflare for the account context, while still tidying the
+		// user parent token.
+		var calls atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.URL.Path != "/user/tokens" {
+				t.Errorf("unexpected tidy request %s %s", r.Method, r.URL.Path)
+			}
 			writeEnvelope(w, http.StatusOK, `{"success":true,"result":[]}`)
 		}))
 		defer srv.Close()
@@ -1364,12 +1380,22 @@ func TestTidyOAuthMode(t *testing.T) {
 		oauth.setRespond(func(url.Values) (int, string) { return http.StatusServiceUnavailable, `busy` })
 
 		status := runTidy(t, b, storage)
-		if types := targetTypes(t, status); !slices.Equal(types, []string{tokenTypeUser}) {
-			t.Fatalf("tidy targets = %v, want [user]", types)
+		if types := targetTypes(t, status); !slices.Equal(types, []string{tokenTypeAccount, tokenTypeUser}) {
+			t.Fatalf("tidy targets = %v, want [account user]", types)
+		}
+		targets := status["last_pass"].(map[string]any)["targets"].([]map[string]any)
+		if errStr, _ := targets[0]["error"].(string); !strings.Contains(errStr, "503") {
+			t.Fatalf("account target error = %q, want error mentioning 503", errStr)
+		}
+		if targets[1]["error"] != "" {
+			t.Fatalf("user target error = %#v, want empty", targets[1]["error"])
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("cloudflare API got %d requests, want 1 (the user target)", got)
 		}
 	})
 
-	t.Run("no_grant_means_no_account_target", func(t *testing.T) {
+	t.Run("no_grant_records_account_error_and_runs_user_target", func(t *testing.T) {
 		var calls atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
@@ -1387,8 +1413,15 @@ func TestTidyOAuthMode(t *testing.T) {
 		mustWrite(t, ctx, b, storage, "config", data)
 
 		status := runTidy(t, b, storage)
-		if types := targetTypes(t, status); !slices.Equal(types, []string{tokenTypeUser}) {
-			t.Fatalf("tidy targets = %v, want [user]", types)
+		if types := targetTypes(t, status); !slices.Equal(types, []string{tokenTypeAccount, tokenTypeUser}) {
+			t.Fatalf("tidy targets = %v, want [account user]", types)
+		}
+		targets := status["last_pass"].(map[string]any)["targets"].([]map[string]any)
+		if errStr, _ := targets[0]["error"].(string); !strings.Contains(errStr, "config/oauth/start") {
+			t.Fatalf("account target error = %q, want error naming config/oauth/start", errStr)
+		}
+		if targets[1]["error"] != "" {
+			t.Fatalf("user target error = %#v, want empty", targets[1]["error"])
 		}
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("cloudflare API got %d requests, want 1 (the user target)", got)
