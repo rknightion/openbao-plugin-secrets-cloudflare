@@ -28,7 +28,7 @@ The targets, in order, are:
 2. Each other distinct `account_id` set on an `account` role, in sorted order.
 3. The `user` context, when `cloudflare_user_api_token` is set.
 
-In [OAuth mode](oauth-mode.md) the account targets use the grant. With no usable grant, the pass has no account targets.
+In [OAuth mode](oauth-mode.md) the account targets use the grant. When no access token can be obtained (an unauthorised mount, a lost grant, or a failing token endpoint), the pass records one failed `account` target with a scrubbed error, makes no Cloudflare API call for the account context, and still runs the `user` target if configured. That pass counts as the hourly attempt and increments `openbao_cloudflare_tidy_runs_total` with `outcome="error"` (unless the `user` target was rate limited). An OAuth mount that has never been authorised therefore counts an error each hour until you authorise it or set `disable_periodic_tidy=true`.
 
 !!! note "Mounts that share an account"
     A parent token lists every token in its account. If several mounts manage the same Cloudflare account, a pass on one mount can delete expired `obao-` tokens that another mount minted. See [Security](security.md#4-tidy-safety-and-cross-mount-cleanup).

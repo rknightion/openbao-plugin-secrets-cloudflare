@@ -72,7 +72,8 @@ If `creds` fails because the grant lacks the scope that creates tokens, check th
 | You see | Cause and fix |
 | --- | --- |
 | HTTP 409, `a tidy pass is already running` | Wait for `bao read cloudflare/tidy/status` to show `running: false`. |
-| A target in `tidy/status` with a non-empty `error` | Read the error. A rate limit ends that target's work for the pass, and the next pass retries. |
+| A target in `tidy/status` with a non-empty `error` | Read the error. A rate limit ends that target's work for the pass, and the next pass retries. In OAuth mode, a missing grant or a failed token refresh records one failed `account` target without calling the Cloudflare API and waits a full hour before the next periodic attempt. |
+| `openbao_cloudflare_tidy_runs_total{outcome="error"}` rises once an hour on an OAuth mount | The mount has OAuth mode configured without a usable grant (including a mount that has never been authorised), or token refreshes are failing. Check `bao read cloudflare/tidy/status` and `oauth_authorized` on `config`, then authorise through `config/oauth/start` or set `disable_periodic_tidy=true` if the mount is intentionally idle. |
 | Expired tokens remain at Cloudflare | Tidy deletes only tokens named `obao-` that have an `expires_on` in the past. Tokens made another way are never touched. See [Token tidying](tidy.md). |
 | `last_pass` is `null` | No pass has finished since the plugin loaded. |
 
