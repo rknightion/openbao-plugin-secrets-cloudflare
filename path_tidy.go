@@ -107,47 +107,9 @@ already running.`,
 }
 
 func (b *cloudflareBackend) pathTidyUpdate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	b.tidyMu.Lock()
-	closed := b.tidyClosed
-	alreadyRunning := b.tidyRunning
-	b.tidyMu.Unlock()
-	if closed {
-		return nil, errors.New("backend is shutting down")
-	}
-	if alreadyRunning {
-		return nil, logical.CodedError(http.StatusConflict, "a tidy pass is already running")
-	}
-
-	cfg, targets, err := b.snapshotTidyTargets(ctx, req.Storage, false)
-	if err != nil {
+	if err := b.startTidyPass(ctx, req.Storage, false); err != nil {
 		return nil, err
 	}
-	if cfg == nil {
-		return nil, errBackendNotConfigured
-	}
-
-	passStart := b.currentTime()
-	passCtx, cancel := context.WithTimeout(context.Background(), tidyPassTimeout)
-	done := make(chan struct{})
-
-	b.tidyMu.Lock()
-	if b.tidyClosed {
-		b.tidyMu.Unlock()
-		cancel()
-		return nil, errors.New("backend is shutting down")
-	}
-	if b.tidyRunning {
-		b.tidyMu.Unlock()
-		cancel()
-		return nil, logical.CodedError(http.StatusConflict, "a tidy pass is already running")
-	}
-	b.tidyRunning = true
-	b.tidyLastStart = passStart
-	b.tidyCancel = cancel
-	b.tidyDone = done
-	b.tidyMu.Unlock()
-
-	go b.runTidyPass(passCtx, cancel, passStart, targets, done)
 
 	return logical.RespondWithStatusCode(
 		&logical.Response{Data: map[string]any{"started": true}},
@@ -182,33 +144,66 @@ func (b *cloudflareBackend) periodicFunc(ctx context.Context, req *logical.Reque
 	if req == nil || req.Storage == nil {
 		return nil
 	}
+	return b.startTidyPass(ctx, req.Storage, true)
+}
 
+// canStartTidyLocked reports whether a tidy pass can start at now.
+// Caller must hold b.tidyMu. Manual calls return an error when the backend is
+// closed or a pass is already running; periodic calls silently skip any block
+// condition, including tidyInterval.
+func (b *cloudflareBackend) canStartTidyLocked(now time.Time, periodic bool) (bool, error) {
+	if b.tidyClosed {
+		if periodic {
+			return false, nil
+		}
+		return false, errors.New("backend is shutting down")
+	}
+	if b.tidyRunning {
+		if periodic {
+			return false, nil
+		}
+		return false, logical.CodedError(http.StatusConflict, "a tidy pass is already running")
+	}
+	if periodic && now.Sub(b.tidyLastStart) < tidyInterval {
+		return false, nil
+	}
+	return true, nil
+}
+
+// startTidyPass validates start preconditions, snapshots targets, and launches
+// a background tidy pass.
+func (b *cloudflareBackend) startTidyPass(ctx context.Context, s logical.Storage, periodic bool) error {
 	now := b.currentTime()
 	b.tidyMu.Lock()
-	skip := b.tidyClosed || b.tidyRunning || now.Sub(b.tidyLastStart) < tidyInterval
+	ok, err := b.canStartTidyLocked(now, periodic)
 	b.tidyMu.Unlock()
-	if skip {
-		return nil
+	if !ok {
+		return err
 	}
 
-	cfg, targets, err := b.snapshotTidyTargets(ctx, req.Storage, true)
+	cfg, targets, err := b.snapshotTidyTargets(ctx, s, periodic)
 	if err != nil {
 		return err
 	}
-	if cfg == nil || cfg.DisablePeriodicTidy {
+	if cfg == nil {
+		if periodic {
+			return nil
+		}
+		return errBackendNotConfigured
+	}
+	if periodic && cfg.DisablePeriodicTidy {
 		return nil
 	}
 
 	passStart := b.currentTime()
-	passCtx, cancel := context.WithTimeout(context.Background(), tidyPassTimeout)
-	done := make(chan struct{})
 
 	b.tidyMu.Lock()
-	if b.tidyClosed || b.tidyRunning || passStart.Sub(b.tidyLastStart) < tidyInterval {
+	if ok, err := b.canStartTidyLocked(passStart, periodic); !ok {
 		b.tidyMu.Unlock()
-		cancel()
-		return nil
+		return err
 	}
+	passCtx, cancel := context.WithTimeout(context.Background(), tidyPassTimeout)
+	done := make(chan struct{})
 	b.tidyRunning = true
 	b.tidyLastStart = passStart
 	b.tidyCancel = cancel
@@ -425,63 +420,17 @@ func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, p
 	client := b.newClient(target.parentToken)
 	client.no429Retry = true
 
-	var allTokens []tokenSummary
-	var totalCount int
-
-	// List every page before deleting anything so page offsets do not shift
-	// underneath us mid-enumeration.
-	for page := 1; ; page++ {
-		tokens, info, err := client.listTokens(ctx, target.scope, page)
-		if err != nil {
-			res.Listed = len(allTokens)
-			if totalCount > 0 {
-				res.TotalCount = totalCount
-			} else {
-				res.TotalCount = res.Listed
-			}
-			res.rateLimited = isRateLimitedError(err)
-			res.Error = tidyErrorString(err, target)
-			return res
-		}
-
-		allTokens = append(allTokens, tokens...)
-		if info != nil && info.TotalCount > 0 {
-			totalCount = info.TotalCount
-		}
-
-		if len(tokens) == 0 {
-			break
-		}
-		if info != nil && info.TotalPages > 0 {
-			if page >= info.TotalPages {
-				break
-			}
-		} else {
-			perPage := listTokensPerPage
-			if info != nil && info.PerPage > 0 {
-				perPage = info.PerPage
-			}
-			if len(tokens) < perPage {
-				break
-			}
-		}
-		if page >= maxTidyPages {
-			res.Listed = len(allTokens)
-			if totalCount > 0 {
-				res.TotalCount = totalCount
-			} else {
-				res.TotalCount = res.Listed
-			}
-			res.Error = fmt.Sprintf("exceeded maximum page limit (%d) while listing tokens", maxTidyPages)
-			return res
-		}
-	}
-
+	allTokens, totalCount, err := listTidyTokens(ctx, client, target.scope)
 	res.Listed = len(allTokens)
 	if totalCount > 0 {
 		res.TotalCount = totalCount
 	} else {
 		res.TotalCount = res.Listed
+	}
+	if err != nil {
+		res.rateLimited = isRateLimitedError(err)
+		res.Error = tidyErrorString(err, target)
+		return res
 	}
 
 	matched := make([]tokenSummary, 0)
@@ -514,6 +463,47 @@ func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, p
 	}
 
 	return res
+}
+
+// listTidyTokens lists every page of tokens for scope before any deletions so
+// page offsets do not shift mid-enumeration.
+func listTidyTokens(ctx context.Context, client *cloudflareClient, scope tokenScope) ([]tokenSummary, int, error) {
+	var allTokens []tokenSummary
+	var totalCount int
+
+	for page := 1; ; page++ {
+		tokens, info, err := client.listTokens(ctx, scope, page)
+		if err != nil {
+			return allTokens, totalCount, err
+		}
+
+		allTokens = append(allTokens, tokens...)
+		if info != nil && info.TotalCount > 0 {
+			totalCount = info.TotalCount
+		}
+
+		if len(tokens) == 0 {
+			break
+		}
+		if info != nil && info.TotalPages > 0 {
+			if page >= info.TotalPages {
+				break
+			}
+		} else {
+			perPage := listTokensPerPage
+			if info != nil && info.PerPage > 0 {
+				perPage = info.PerPage
+			}
+			if len(tokens) < perPage {
+				break
+			}
+		}
+		if page >= maxTidyPages {
+			return allTokens, totalCount, fmt.Errorf("exceeded maximum page limit (%d) while listing tokens", maxTidyPages)
+		}
+	}
+
+	return allTokens, totalCount, nil
 }
 
 // shouldTidyToken decides whether a listed token is eligible for deletion.
