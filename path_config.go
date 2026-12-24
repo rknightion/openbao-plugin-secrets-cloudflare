@@ -346,6 +346,15 @@ func (b *cloudflareBackend) pathConfigDelete(ctx context.Context, req *logical.R
 // walKindRotateRoot is the WAL kind written around a parent-token roll.
 const walKindRotateRoot = "rotate-root"
 
+// Detached timeouts for the non-idempotent phase of rotate-root. Once
+// Cloudflare commits the roll, the old secret is invalidated and the new one
+// is returned only once, so the roll and the subsequent storage writes must
+// outlive caller cancellation and carry separate timeout budgets.
+const (
+	rotateRootRollTimeout    = 60 * time.Second
+	rotateRootPersistTimeout = 30 * time.Second
+)
+
 // walRotateRoot records an in-flight parent token roll. The entry is written
 // BEFORE the roll - doubling as a proof that storage is writable, so a broken
 // storage backend aborts the rotation before anything is invalidated - and
@@ -482,6 +491,11 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 		return nil, fmt.Errorf("verifying parent token before rotation: %w", err)
 	}
 
+	// Stop if the caller gave up before anything is written or invalidated.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("aborting rotation before writing WAL (nothing was invalidated): %w", err)
+	}
+
 	// Write the WAL before rolling: it both marks the in-flight rotation for
 	// walRollback and proves storage is writable - if this fails, abort now,
 	// before the old value is invalidated.
@@ -494,7 +508,24 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 		return nil, fmt.Errorf("aborting rotation, storage is not writable (nothing was invalidated): %w", err)
 	}
 
-	newValue, err := client.rollToken(ctx, scope, tokenID)
+	// If the caller cancelled while the WAL write was in flight, clean up the
+	// WAL and abort before rolling so nothing is invalidated at Cloudflare.
+	if err := ctx.Err(); err != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), rotateRootPersistTimeout)
+		defer cleanupCancel()
+		if delErr := framework.DeleteWAL(cleanupCtx, req.Storage, walID); delErr != nil {
+			b.Logger().Warn("rotation aborted before roll but the WAL entry could not be removed; the rollback manager will reap it", "error", delErr)
+		}
+		return nil, fmt.Errorf("aborting rotation before rolling parent token (nothing was invalidated): %w", err)
+	}
+
+	// Detach from caller cancellation and deadline before rolling: once
+	// Cloudflare commits the PUT, the old value is invalidated and the new one
+	// is returned only once, so abandoning the response would strand the mount.
+	rollCtx, rollCancel := context.WithTimeout(context.WithoutCancel(ctx), rotateRootRollTimeout)
+	defer rollCancel()
+
+	newValue, err := client.rollToken(rollCtx, scope, tokenID)
 	if err != nil {
 		if isRateLimitedError(err) {
 			outcome = metricOutcomeRateLimited
@@ -515,9 +546,15 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 		config.APIToken = newValue
 	}
 
+	// Persist the new value and delete the WAL on a separate detached context
+	// with its own timeout so a slow roll cannot starve storage writes and a
+	// cancelled caller cannot lose the already-rolled secret.
+	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), rotateRootPersistTimeout)
+	defer persistCancel()
+
 	entry, err := logical.StorageEntryJSON(configStoragePath, config)
 	if err == nil {
-		err = req.Storage.Put(ctx, entry)
+		err = req.Storage.Put(persistCtx, entry)
 	}
 	if err != nil {
 		// The Cloudflare-side roll already happened: the old value is dead and
@@ -528,11 +565,11 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 			"token_type", tokenType, "token_id", tokenID, "error", err)
 		return nil, fmt.Errorf(
 			"parent token (id %s) was rolled at Cloudflare but persisting the new value failed: %w. "+
-				"The stored %s credential is now invalid: retry this rotation immediately (it rolls again and persists), "+
-				"or mint a fresh parent token in the Cloudflare dashboard and write it to the config endpoint",
+				"The stored %s credential is now invalid and cannot be rotated again; "+
+				"create a new top-level parent token in the Cloudflare dashboard and write it to the config endpoint",
 			tokenID, err, tokenType)
 	}
-	if err := framework.DeleteWAL(ctx, req.Storage, walID); err != nil {
+	if err := framework.DeleteWAL(persistCtx, req.Storage, walID); err != nil {
 		// Harmless: walRollback will verify the (healthy) state and reap it.
 		b.Logger().Warn("rotation succeeded but the WAL entry could not be removed; the rollback manager will reap it", "error", err)
 	}

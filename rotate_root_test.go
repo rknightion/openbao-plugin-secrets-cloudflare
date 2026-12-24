@@ -1,6 +1,7 @@
 package cloudflaresecrets
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -9,9 +10,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/go-hclog"
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // TestRotateRootAccount verifies config/rotate-root discovers the parent
@@ -141,6 +145,92 @@ func (f *failingStorage) Put(ctx context.Context, entry *logical.StorageEntry) e
 
 var errInjectedPut = errors.New("storage put failed (injected)")
 
+// syncBuffer is a concurrency-safe buffer for capturing backend logs under -race.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// contextAwareStorage wraps a logical.Storage and honours ctx cancellation on
+// every operation (unlike logical.InmemStorage), matching real OpenBao storage
+// backends. It also records whether config persistence and WAL deletion ran on
+// a context carrying a deadline.
+type contextAwareStorage struct {
+	logical.Storage
+
+	mu                   sync.Mutex
+	onPutWAL             func()
+	putConfigHasDeadline bool
+	putConfigDeadline    time.Time
+	deleteWALHasDeadline bool
+	deleteWALDeadline    time.Time
+}
+
+func (s *contextAwareStorage) List(ctx context.Context, prefix string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.Storage.List(ctx, prefix)
+}
+
+func (s *contextAwareStorage) Get(ctx context.Context, key string) (*logical.StorageEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.Storage.Get(ctx, key)
+}
+
+func (s *contextAwareStorage) Put(ctx context.Context, entry *logical.StorageEntry) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if entry.Key == configStoragePath {
+		deadline, ok := ctx.Deadline()
+		s.mu.Lock()
+		s.putConfigHasDeadline = ok
+		s.putConfigDeadline = deadline
+		s.mu.Unlock()
+	}
+	if err := s.Storage.Put(ctx, entry); err != nil {
+		return err
+	}
+	if strings.HasPrefix(entry.Key, "wal/") {
+		s.mu.Lock()
+		cb := s.onPutWAL
+		s.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
+	}
+	return nil
+}
+
+func (s *contextAwareStorage) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.HasPrefix(key, "wal/") {
+		deadline, ok := ctx.Deadline()
+		s.mu.Lock()
+		s.deleteWALHasDeadline = ok
+		s.deleteWALDeadline = deadline
+		s.mu.Unlock()
+	}
+	return s.Storage.Delete(ctx, key)
+}
+
 // rotateFakeCF is a stateful fake for the rotation endpoints: verify answers
 // with the token ID matching the presented bearer value, roll flips the live
 // value, and every call is counted.
@@ -150,34 +240,69 @@ type rotateFakeCF struct {
 	mu                     sync.Mutex
 	liveValue              string
 	truncateRollResponse   bool
+	onVerify               func()
+	onRoll                 func()
 	verifyCalls, rollCalls int
 }
 
-func (f *rotateFakeCF) handler(w http.ResponseWriter, r *http.Request) {
+func (f *rotateFakeCF) getLiveValue() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.liveValue
+}
 
+func (f *rotateFakeCF) getRollCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rollCalls
+}
+
+func (f *rotateFakeCF) handler(w http.ResponseWriter, r *http.Request) {
 	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	switch {
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens/verify"):
+		f.mu.Lock()
 		f.verifyCalls++
-		if bearer != f.liveValue {
+		valid := bearer == f.liveValue
+		tokID := f.tokID
+		onVerify := f.onVerify
+		f.mu.Unlock()
+
+		if onVerify != nil {
+			onVerify()
+		}
+		if !valid {
 			writeEnvelope(w, http.StatusUnauthorized, `{"success":false,"errors":[{"code":10000,"message":"invalid token"}]}`)
 			return
 		}
-		writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"`+f.tokID+`","status":"active"}}`)
+		writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"`+tokID+`","status":"active"}}`)
 	case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/tokens/"+f.tokID+"/value"):
+		f.mu.Lock()
 		f.rollCalls++
-		if bearer != f.liveValue {
+		valid := bearer == f.liveValue
+		var rolledValue string
+		var truncate bool
+		var onRoll func()
+		if valid {
+			f.liveValue = f.liveValue + "-rolled"
+			rolledValue = f.liveValue
+			truncate = f.truncateRollResponse
+			onRoll = f.onRoll
+		}
+		f.mu.Unlock()
+
+		if !valid {
 			writeEnvelope(w, http.StatusUnauthorized, `{"success":false,"errors":[{"code":10000,"message":"invalid token"}]}`)
 			return
 		}
-		f.liveValue = f.liveValue + "-rolled"
-		if f.truncateRollResponse {
+		if onRoll != nil {
+			onRoll()
+		}
+		if truncate {
 			writeEnvelope(w, http.StatusOK, `{"success":true,"result":`)
 			return
 		}
-		writeEnvelope(w, http.StatusOK, `{"success":true,"result":"`+f.liveValue+`"}`)
+		writeEnvelope(w, http.StatusOK, `{"success":true,"result":"`+rolledValue+`"}`)
 	default:
 		f.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
@@ -186,17 +311,37 @@ func (f *rotateFakeCF) handler(w http.ResponseWriter, r *http.Request) {
 
 func newRotateEnv(t *testing.T, oldValue, tokID string) (*rotateFakeCF, logical.Backend, logical.Storage) {
 	t.Helper()
+	fake, b, storage, _ := newRotateEnvWithLogs(t, oldValue, tokID)
+	return fake, b, storage
+}
+
+func newRotateEnvWithLogs(t *testing.T, oldValue, tokID string) (*rotateFakeCF, logical.Backend, logical.Storage, *syncBuffer) {
+	t.Helper()
 
 	fake := &rotateFakeCF{t: t, tokID: tokID, liveValue: oldValue}
 	srv := httptest.NewServer(http.HandlerFunc(fake.handler))
 	t.Cleanup(srv.Close)
 
-	b, storage := newTestBackendWithAPI(t, srv.URL)
+	logBuf := &syncBuffer{}
+	storage := &logical.InmemStorage{}
+	conf := logical.TestBackendConfig()
+	conf.StorageView = storage
+	conf.Logger = hclog.New(&hclog.LoggerOptions{
+		Name:   "rotate-root-test",
+		Output: logBuf,
+		Level:  hclog.Trace,
+	})
+	b := newBackend(newPluginMetrics(prometheus.NewRegistry()))
+	b.apiBaseURL = srv.URL
+	if err := b.Setup(context.Background(), conf); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
 	mustWrite(t, context.Background(), b, storage, "config", map[string]interface{}{
 		"cloudflare_account_id": testAccountID,
 		"cloudflare_api_token":  oldValue,
 	})
-	return fake, b, storage
+	return fake, b, storage, logBuf
 }
 
 func rotate(ctx context.Context, b logical.Backend, s logical.Storage) (*logical.Response, error) {
@@ -267,19 +412,35 @@ func TestRotateRootAmbiguousFailureLeavesWAL(t *testing.T) {
 }
 
 // TestRotateRootPersistFailureLeavesWAL: the roll happened but the new value
-// could not be stored - the error explains recovery, the WAL survives, and the
-// rollback pass diagnoses the stranded credential loudly (keeps the WAL).
+// could not be stored - the error gives dashboard recovery steps with no retry
+// advice, never exposes the rolled secret in errors or logs, keeps the WAL,
+// and lets the rollback pass diagnose the stranded credential loudly.
 func TestRotateRootPersistFailureLeavesWAL(t *testing.T) {
 	const tokID = "abcdef0123456789abcdef0123456789"
-	fake, b, storage := newRotateEnv(t, "OLD", tokID)
+	fake, b, storage, logBuf := newRotateEnvWithLogs(t, "OLD-ROTATE-TOKEN", tokID)
 	ctx := context.Background()
 
 	_, err := rotate(ctx, b, &failingStorage{Storage: storage, failPutPrefix: configStoragePath})
-	if err == nil || !strings.Contains(err.Error(), "mint a fresh parent token") {
-		t.Fatalf("expected a recovery-path error, got %v", err)
+	if err == nil {
+		t.Fatal("expected a recovery-path error, got nil")
 	}
-	if fake.rollCalls != 1 {
-		t.Fatalf("expected exactly one roll, got %d", fake.rollCalls)
+	errText := err.Error()
+	if !strings.Contains(errText, "Cloudflare dashboard") || !strings.Contains(errText, "config") {
+		t.Fatalf("expected error to include Cloudflare dashboard and config recovery steps, got %q", errText)
+	}
+	lowerErr := strings.ToLower(errText)
+	if strings.Contains(lowerErr, "retry") || strings.Contains(lowerErr, "rolls again") {
+		t.Fatalf("persist-failure error must not advise retrying rotation, got %q", errText)
+	}
+	rolledValue := fake.getLiveValue()
+	if strings.Contains(errText, rolledValue) {
+		t.Fatalf("persist-failure error leaked the rolled token value")
+	}
+	if strings.Contains(logBuf.String(), rolledValue) {
+		t.Fatalf("backend logs leaked the rolled token value on persist failure")
+	}
+	if fake.getRollCalls() != 1 {
+		t.Fatalf("expected exactly one roll, got %d", fake.getRollCalls())
 	}
 
 	walIDs, err := framework.ListWAL(ctx, storage)
@@ -292,11 +453,142 @@ func TestRotateRootPersistFailureLeavesWAL(t *testing.T) {
 	}
 
 	// The rollback pass must detect the stranded credential: the stored value
-	// ("OLD") no longer authenticates because Cloudflare holds "OLD-rolled".
+	// no longer authenticates because Cloudflare holds the rolled value.
 	cb, _ := b.(*cloudflareBackend)
 	rbErr := cb.walRollback(ctx, &logical.Request{Storage: storage}, entry.Kind, entry.Data)
 	if rbErr == nil || !strings.Contains(rbErr.Error(), "no longer authenticates") {
 		t.Fatalf("rollback should keep flagging the stranded credential, got %v", rbErr)
+	}
+	if strings.Contains(rbErr.Error(), rolledValue) || strings.Contains(logBuf.String(), rolledValue) {
+		t.Fatalf("rollback output leaked the rolled token value")
+	}
+}
+
+// TestRotateRootCallerCancelDuringRoll: once the roll has started, cancelling
+// the caller's context must not abort the roll, persisting the new value, or
+// deleting the WAL. The stored token must match Cloudflare's live value,
+// exactly one roll must happen, no WAL may remain, and the new value must
+// never appear in responses or logs.
+func TestRotateRootCallerCancelDuringRoll(t *testing.T) {
+	const tokID = "abcdef0123456789abcdef0123456789"
+	fake, b, storage, logBuf := newRotateEnvWithLogs(t, "OLD-ROTATE-TOKEN", tokID)
+	ctxStorage := &contextAwareStorage{Storage: storage}
+
+	callerCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	callerDeadline, _ := callerCtx.Deadline()
+
+	fake.onRoll = func() {
+		cancel()
+		time.Sleep(100 * time.Millisecond) // let a request-coupled client see the cancellation
+	}
+
+	resp, err := rotate(callerCtx, b, ctxStorage)
+
+	cfg, cfgErr := getConfig(context.Background(), storage)
+	if cfgErr != nil {
+		t.Fatalf("getConfig: %v", cfgErr)
+	}
+	wantLive := fake.getLiveValue()
+	if cfg.APIToken != wantLive {
+		t.Fatalf("stored token does not match live Cloudflare token after caller cancel during roll (rotate err=%v)", err)
+	}
+	if err != nil || (resp != nil && resp.IsError()) {
+		t.Fatalf("rotate failed after caller cancel during roll: err=%v resp=%v", err, resp)
+	}
+	if got := fake.getRollCalls(); got != 1 {
+		t.Fatalf("expected exactly one roll, got %d", got)
+	}
+	walIDs, walErr := framework.ListWAL(context.Background(), storage)
+	if walErr != nil || len(walIDs) != 0 {
+		t.Fatalf("expected no WAL left after caller cancel during roll, got %v (err=%v)", walIDs, walErr)
+	}
+
+	ctxStorage.mu.Lock()
+	putHasDeadline := ctxStorage.putConfigHasDeadline
+	putDeadline := ctxStorage.putConfigDeadline
+	delHasDeadline := ctxStorage.deleteWALHasDeadline
+	delDeadline := ctxStorage.deleteWALDeadline
+	ctxStorage.mu.Unlock()
+
+	if !putHasDeadline || !putDeadline.After(callerDeadline) {
+		t.Fatalf("config persist did not use a detached context with its own timeout (hasDeadline=%v, deadline=%v, callerDeadline=%v)", putHasDeadline, putDeadline, callerDeadline)
+	}
+	if !delHasDeadline || !delDeadline.After(callerDeadline) {
+		t.Fatalf("WAL delete did not use a detached context with its own timeout (hasDeadline=%v, deadline=%v, callerDeadline=%v)", delHasDeadline, delDeadline, callerDeadline)
+	}
+
+	for k, v := range resp.Data {
+		if s, ok := v.(string); ok && strings.Contains(s, wantLive) {
+			t.Fatalf("response field %q leaked the rolled token value", k)
+		}
+	}
+	if strings.Contains(logBuf.String(), wantLive) {
+		t.Fatalf("backend logs leaked the rolled token value")
+	}
+}
+
+// TestRotateRootCancelBeforeRoll: a context cancelled before the roll begins
+// must not roll the token at Cloudflare, must leave the stored token
+// unchanged, and must not leave a WAL behind.
+func TestRotateRootCancelBeforeRoll(t *testing.T) {
+	const (
+		tokID    = "abcdef0123456789abcdef0123456789"
+		oldValue = "OLD-ROTATE-TOKEN"
+	)
+
+	cases := []struct {
+		name  string
+		setup func(fake *rotateFakeCF, ctxStorage *contextAwareStorage, cancel context.CancelFunc)
+	}{
+		{
+			name: "already_cancelled",
+			setup: func(_ *rotateFakeCF, _ *contextAwareStorage, cancel context.CancelFunc) {
+				cancel()
+			},
+		},
+		{
+			name: "cancelled_during_verify",
+			setup: func(fake *rotateFakeCF, _ *contextAwareStorage, cancel context.CancelFunc) {
+				fake.onVerify = func() { cancel() }
+			},
+		},
+		{
+			name: "cancelled_after_wal_before_roll",
+			setup: func(_ *rotateFakeCF, ctxStorage *contextAwareStorage, cancel context.CancelFunc) {
+				ctxStorage.onPutWAL = func() { cancel() }
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, b, storage := newRotateEnv(t, oldValue, tokID)
+			ctxStorage := &contextAwareStorage{Storage: storage}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tc.setup(fake, ctxStorage, cancel)
+
+			_, err := rotate(ctx, b, ctxStorage)
+			if err == nil {
+				t.Fatal("expected rotation to abort when caller context is cancelled before roll")
+			}
+			if got := fake.getRollCalls(); got != 0 {
+				t.Fatalf("expected 0 rolls on pre-roll cancellation, got %d", got)
+			}
+			cfg, cfgErr := getConfig(context.Background(), storage)
+			if cfgErr != nil {
+				t.Fatalf("getConfig: %v", cfgErr)
+			}
+			if cfg.APIToken != oldValue || fake.getLiveValue() != oldValue {
+				t.Fatalf("stored or live token changed despite pre-roll cancellation")
+			}
+			walIDs, walErr := framework.ListWAL(context.Background(), storage)
+			if walErr != nil || len(walIDs) != 0 {
+				t.Fatalf("expected no WAL left on pre-roll cancellation, got %v (err=%v)", walIDs, walErr)
+			}
+		})
 	}
 }
 
