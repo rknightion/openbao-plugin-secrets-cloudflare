@@ -121,7 +121,7 @@ path "cloudflare/creds/dns-editor" {
 
 Cloudflare enforces a **500-token** quota per account (and a **50-token** quota per user). Probe 9 demonstrates that expired tokens remain in Cloudflare's token list with `status` still reported as `active` and continue counting toward `total_count` (both with and without `include_expired`) until explicitly deleted.
 
-Before every token creation, the plugin reads that shared `total_count` with expired tokens included. It serializes the count and create operations within the mount and refuses the mint once 90% of the account or user allocation is occupied. A credential consumer therefore cannot consume the reserved 10% headroom through repeated or concurrent requests to its role. Successful lease revocation and tidy delete tokens from Cloudflare, so the next admission check observes the released capacity.
+Before every token creation, the plugin reads that shared `total_count` with expired tokens included. It serialises the count and create operations per Cloudflare token scope (each account ID and the user context separately) within the mount and refuses the mint once 90% of the account or user allocation is occupied. A queued request that is cancelled or times out stops waiting without calling Cloudflare. A credential consumer therefore cannot consume the reserved 10% headroom through repeated or concurrent requests to its role, while slow or blocked calls in one scope do not stall unrelated scopes. Successful lease revocation and tidy delete tokens from Cloudflare, so the next admission check observes the released capacity.
 
 **Defense in depth:**
 

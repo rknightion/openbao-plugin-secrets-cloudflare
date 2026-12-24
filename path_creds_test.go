@@ -1115,3 +1115,42 @@ func TestCredsMintLock(t *testing.T) {
 		}
 	})
 }
+
+// TestCredsAcquireMintLock verifies zero-value backend lazy initialization and
+// deterministic cancellation when a context is already done while the scope
+// lock is free.
+func TestCredsAcquireMintLock(t *testing.T) {
+	t.Run("lazy_init_on_zero_backend", func(t *testing.T) {
+		var b cloudflareBackend
+		scope := tokenScope{Type: tokenTypeAccount, AccountID: testAccountID}
+		release, err := b.acquireMintLock(context.Background(), scope)
+		if err != nil {
+			t.Fatalf("acquireMintLock on zero backend: %v", err)
+		}
+		release()
+	})
+
+	t.Run("precancelled_context_never_acquires_or_leaks_slot", func(t *testing.T) {
+		var b cloudflareBackend
+		scope := tokenScope{Type: tokenTypeAccount, AccountID: testAccountID}
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		for range 50 {
+			release, err := b.acquireMintLock(cancelled, scope)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("acquireMintLock(cancelled) err = %v, want %v", err, context.Canceled)
+			}
+			if release != nil {
+				t.Fatal("acquireMintLock(cancelled) returned non-nil release func")
+			}
+		}
+
+		// The slot must still be free for a live caller.
+		release, err := b.acquireMintLock(context.Background(), scope)
+		if err != nil {
+			t.Fatalf("acquireMintLock(live) after cancelled calls: %v", err)
+		}
+		release()
+	})
+}
