@@ -45,7 +45,10 @@ Every write operation rejects parameters outside the path's schema with HTTP 400
 | `ttl` | duration | `1h` |
 | `max_ttl` | duration | `24h` |
 | `disable_periodic_tidy` | bool | `false` |
+| `allowed_permission_groups` | comma-separated list | `[]` |
 | `verify_connection` | bool | `false` |
+
+`allowed_permission_groups` is an optional list of Cloudflare permission group IDs enforced at mint time after name resolution. Empty or unset means no limit. It limits permissions only, not which zones or resources a role targets, and relies on `config` being held by a different OpenBao policy from `role/*`. See [Restrict mintable permission groups](../configuration.md#restrict-mintable-permission-groups) and [Security](../security.md#1-role-writers-hold-near-account-root-authority).
 
 `verify_connection` is a write-only preflight check: it is never stored and never appears on read. It proves each static parent token can list tokens, not that it can mint. See [Verify credentials on write](../configuration.md#verify-credentials-on-write).
 

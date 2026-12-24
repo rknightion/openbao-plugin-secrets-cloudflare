@@ -9,7 +9,7 @@ reader: operator
 A role describes the token the plugin mints: its context, its Cloudflare policies, optional client IP restrictions, whether to derive R2 S3 credentials, and its lease bounds. This page covers the `role/<name>` path. To mint from a role, see [Credentials and leases](credentials.md).
 
 !!! warning "Role writers hold close to account-root authority"
-    The plugin sends a role's `policies` to Cloudflare as written. A parent API token that can create tokens can create them with permissions it does not hold itself, so anyone who can write roles can grant a token almost any permission in the account. Limit `role/*` write access with OpenBao policies. See [Security](security.md).
+    The plugin sends a role's `policies` to Cloudflare as written. A parent API token that can create tokens can create them with permissions it does not hold itself, so anyone who can write roles can grant a token almost any permission in the account. To cap which permission groups a mount can mint, set `allowed_permission_groups` on `config` and keep `config` under a different OpenBao policy from `role/*`. `allowed_permission_groups` limits permissions only, not which zones or resources a role targets. See [Configuration](configuration.md#restrict-mintable-permission-groups) and [Security](security.md#1-role-writers-hold-near-account-root-authority).
 
 ## Write a role
 
@@ -66,7 +66,7 @@ A role read returns `token_type`, `account_id`, `policies`, `request_ip_in`, `re
 
 The array must hold at least one policy.
 
-Reference permission groups by `id`. A `name` costs one extra call to Cloudflare's permission group list on every mint, and fails if more than one group shares the name (`cloudflare permission group name "<name>" is ambiguous`). A name that no group has fails with `unknown cloudflare permission group name "<name>"`. Names match without regard to case. If an entry has both, the `id` is used. Role writes validate `policies` locally without calling Cloudflare.
+Reference permission groups by `id`. A `name` costs one extra call to Cloudflare's permission group list on every mint, and fails if more than one group shares the name (`cloudflare permission group name "<name>" is ambiguous`). A name that no group has fails with `unknown cloudflare permission group name "<name>"`. Names match without regard to case. If an entry has both, the `id` is used. Role writes validate `policies` locally without calling Cloudflare and without checking `allowed_permission_groups`; the mount allow list is enforced at mint time after names resolve to IDs.
 
 ## Discover permission groups
 
