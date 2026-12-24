@@ -56,6 +56,20 @@ func (c *cloudflareConfig) oauthEnabled() bool {
 	return c.OAuthClientID != ""
 }
 
+func (c *cloudflareConfig) clone() *cloudflareConfig {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.OAuthScopes = slices.Clone(c.OAuthScopes)
+	return &cp
+}
+
+type verifyTarget struct {
+	scope tokenScope
+	token string
+}
+
 // parentTokenFor returns the configured parent API token for a token context,
 // or an error explaining which credential is missing.
 func (c *cloudflareConfig) parentTokenFor(tokenType string) (string, error) {
@@ -143,6 +157,10 @@ func pathConfig(b *cloudflareBackend) *framework.Path {
 				Type:        framework.TypeBool,
 				Description: "Disable the periodic hourly tidy pass that deletes expired obao- tokens. Manual writes to tidy still run. Defaults to false.",
 			},
+			"verify_connection": {
+				Type:        framework.TypeBool,
+				Description: "When true, verify each configured static parent token with a page-1 token listing call to Cloudflare before storing. Never stored; proves the token can list tokens, not that it can mint. Defaults to false.",
+			},
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.ReadOperation:   &framework.PathOperation{Callback: b.pathConfigRead},
@@ -201,28 +219,16 @@ func (b *cloudflareBackend) pathConfigRead(ctx context.Context, req *logical.Req
 	}, nil
 }
 
-func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	b.lock.Lock()
-	defer b.lock.Unlock()
-
-	config, err := getConfig(ctx, req.Storage)
-	if err != nil {
-		return nil, err
-	}
-
-	createOperation := req.Operation == logical.CreateOperation
-	if config == nil {
+func mergeAndValidateConfig(existing *cloudflareConfig, createOperation bool, d *framework.FieldData) (*cloudflareConfig, *logical.Response, error) {
+	var config *cloudflareConfig
+	if existing == nil {
 		if !createOperation {
-			return nil, errors.New("config not found during update operation")
+			return nil, nil, errors.New("config not found during update operation")
 		}
 		config = &cloudflareConfig{}
+	} else {
+		config = existing.clone()
 	}
-	// A grant belongs to the account, the client and the scopes it was
-	// approved for.
-	hadOAuth := config.oauthEnabled()
-	oldAccountID := config.AccountID
-	oldClientID := config.OAuthClientID
-	oldScopes := slices.Clone(config.OAuthScopes)
 
 	if v, ok := d.GetOk("cloudflare_account_id"); ok {
 		config.AccountID = v.(string)
@@ -266,61 +272,165 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 		config.DisablePeriodicTidy = v.(bool)
 	}
 	if config.MaxTTL > 0 && config.TTL > config.MaxTTL {
-		return logical.ErrorResponse("ttl cannot exceed max_ttl"), nil
+		return nil, logical.ErrorResponse("ttl cannot exceed max_ttl"), nil
 	}
 
 	// The account context needs the account ID and exactly one credential: a
 	// parent API token, or the OAuth client an OAuth grant is obtained with.
 	if config.oauthEnabled() {
 		if config.APIToken != "" {
-			return logical.ErrorResponse("set either cloudflare_api_token or the oauth_* fields for the account context, not both"), nil
+			return nil, logical.ErrorResponse("set either cloudflare_api_token or the oauth_* fields for the account context, not both"), nil
 		}
 		if config.AccountID == "" {
-			return logical.ErrorResponse("oauth mode requires cloudflare_account_id"), nil
+			return nil, logical.ErrorResponse("oauth mode requires cloudflare_account_id"), nil
 		}
 		if config.OAuthClientSecret == "" {
-			return logical.ErrorResponse("oauth mode requires oauth_client_secret"), nil
+			return nil, logical.ErrorResponse("oauth mode requires oauth_client_secret"), nil
 		}
 		if err := validateOAuthRedirectURI(config.OAuthRedirectURI); err != nil {
-			return logical.ErrorResponse(err.Error()), nil
+			return nil, logical.ErrorResponse(err.Error()), nil
 		}
 		if err := validateOAuthScopes(config.OAuthScopes); err != nil {
-			return logical.ErrorResponse(err.Error()), nil
+			return nil, logical.ErrorResponse(err.Error()), nil
 		}
 	} else {
 		// oauth_client_id is the mode switch: without it the other OAuth
 		// fields mean nothing. Setting one is a mistake worth reporting;
 		// values left over from OAuth mode being turned off are not kept.
 		if oauthDetailWritten {
-			return logical.ErrorResponse("oauth_client_secret, oauth_redirect_uri and oauth_scopes require oauth_client_id"), nil
+			return nil, logical.ErrorResponse("oauth_client_secret, oauth_redirect_uri and oauth_scopes require oauth_client_id"), nil
 		}
 		config.OAuthClientSecret, config.OAuthRedirectURI, config.OAuthScopes = "", "", nil
 		if (config.AccountID == "") != (config.APIToken == "") {
-			return logical.ErrorResponse("account credentials require both cloudflare_account_id and cloudflare_api_token"), nil
+			return nil, logical.ErrorResponse("account credentials require both cloudflare_account_id and cloudflare_api_token"), nil
 		}
 	}
 	if config.AccountID != "" {
 		if err := validateAccountID(config.AccountID); err != nil {
-			return logical.ErrorResponse(err.Error()), nil
+			return nil, logical.ErrorResponse(err.Error()), nil
 		}
 	}
 	// At least one usable context (account and/or user) must be configured.
 	hasAccount := config.AccountID != "" && (config.APIToken != "" || config.oauthEnabled())
 	hasUser := config.UserAPIToken != ""
 	if !hasAccount && !hasUser {
-		return logical.ErrorResponse("configure account credentials (cloudflare_account_id + cloudflare_api_token) and/or a user credential (cloudflare_user_api_token)"), nil
+		return nil, logical.ErrorResponse("configure account credentials (cloudflare_account_id + cloudflare_api_token) and/or a user credential (cloudflare_user_api_token)"), nil
+	}
+
+	return config, nil, nil
+}
+
+// configCredentialsChanged reports whether the stored config's existence,
+// account ID or credentials changed while b.lock was released for a
+// verify_connection check.
+func configCredentialsChanged(before, after *cloudflareConfig) bool {
+	if (before == nil) != (after == nil) {
+		return true
+	}
+	if before == nil {
+		return false
+	}
+	return before.AccountID != after.AccountID ||
+		before.APIToken != after.APIToken ||
+		before.UserAPIToken != after.UserAPIToken ||
+		before.OAuthClientID != after.OAuthClientID ||
+		before.OAuthClientSecret != after.OAuthClientSecret ||
+		before.OAuthRedirectURI != after.OAuthRedirectURI ||
+		!slices.Equal(before.OAuthScopes, after.OAuthScopes)
+}
+
+// shouldClearOAuthGrant reports whether a config change invalidates an
+// existing OAuth grant because the account, client or scopes changed or OAuth
+// mode was turned off.
+func shouldClearOAuthGrant(before, after *cloudflareConfig) bool {
+	if before == nil || !before.oauthEnabled() {
+		return false
+	}
+	return !after.oauthEnabled() ||
+		after.AccountID != before.AccountID ||
+		after.OAuthClientID != before.OAuthClientID ||
+		!slices.Equal(after.OAuthScopes, before.OAuthScopes)
+}
+
+func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+	verifyConnection := d.Get("verify_connection").(bool)
+	createOperation := req.Operation == logical.CreateOperation
+
+	b.lock.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			b.lock.Unlock()
+		}
+	}()
+
+	base, err := getConfig(ctx, req.Storage)
+	if err != nil {
+		return nil, err
+	}
+	merged, errResp, err := mergeAndValidateConfig(base, createOperation, d)
+	if err != nil || errResp != nil {
+		return errResp, err
+	}
+
+	var warnings []string
+	var targets []verifyTarget
+	if verifyConnection {
+		if merged.oauthEnabled() {
+			warnings = append(warnings, "verify_connection skipped the account context because oauth mode is enabled")
+		} else if merged.APIToken != "" {
+			targets = append(targets, verifyTarget{
+				scope: tokenScope{Type: tokenTypeAccount, AccountID: merged.AccountID},
+				token: merged.APIToken,
+			})
+		}
+		if merged.UserAPIToken != "" {
+			targets = append(targets, verifyTarget{
+				scope: tokenScope{Type: tokenTypeUser},
+				token: merged.UserAPIToken,
+			})
+		}
+	}
+
+	if len(targets) > 0 {
+		// Release b.lock before calling Cloudflare so concurrent reads and
+		// role writes are not blocked on network I/O.
+		locked = false
+		b.lock.Unlock()
+
+		for _, target := range targets {
+			if _, _, err := b.newClient(target.token).listTokens(ctx, target.scope, 1); err != nil {
+				return nil, fmt.Errorf("verifying %s parent token: %w", target.scope.Type, err)
+			}
+		}
+
+		b.lock.Lock()
+		locked = true
+
+		current, err := getConfig(ctx, req.Storage)
+		if err != nil {
+			return nil, err
+		}
+		if configCredentialsChanged(base, current) {
+			return nil, logical.CodedError(http.StatusConflict, "config credentials or account ID changed while verifying the connection; retry the write")
+		}
+		base = current
+		merged, errResp, err = mergeAndValidateConfig(base, createOperation, d)
+		if err != nil || errResp != nil {
+			return errResp, err
+		}
 	}
 
 	// Remove the grant before the new settings are stored: if this write then
 	// fails, the context needs a new consent, but a grant is never left paired
 	// with an account, a client or scopes it was not approved for.
-	if hadOAuth && (!config.oauthEnabled() || config.AccountID != oldAccountID || config.OAuthClientID != oldClientID || !slices.Equal(config.OAuthScopes, oldScopes)) {
+	if shouldClearOAuthGrant(base, merged) {
 		if err := b.clearOAuthGrant(ctx, req.Storage); err != nil {
 			return nil, err
 		}
 	}
 
-	entry, err := logical.StorageEntryJSON(configStoragePath, config)
+	entry, err := logical.StorageEntryJSON(configStoragePath, merged)
 	if err != nil {
 		return nil, err
 	}
@@ -328,6 +438,13 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 		return nil, err
 	}
 
+	if len(warnings) > 0 {
+		resp := &logical.Response{}
+		for _, w := range warnings {
+			resp.AddWarning(w)
+		}
+		return resp, nil
+	}
 	return nil, nil
 }
 

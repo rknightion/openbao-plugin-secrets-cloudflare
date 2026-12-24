@@ -2,9 +2,14 @@ package cloudflaresecrets
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/openbao/openbao/sdk/v2/logical"
 )
@@ -370,6 +375,775 @@ func TestConfigChangeClearsOAuthGrant(t *testing.T) {
 		// The consent URL handed out before the change asked for the old scopes.
 		if status, _ := oauthCallback(t, b, storage, map[string]interface{}{"state": u.Query().Get("state"), "code": testOAuthCode}); status != http.StatusBadRequest {
 			t.Fatalf("callback for a cancelled authorization: status = %d, want 400", status)
+		}
+	})
+}
+
+func TestConfigVerifyConnection(t *testing.T) {
+	const (
+		otherAccountID = "fedcba9876543210fedcba9876543210"
+		testPolicies   = `[{"permission_groups":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`
+	)
+
+	listOK := `{"success":true,"result":[],"result_info":{"page":1,"per_page":50,"count":0,"total_count":150,"total_pages":3}}`
+
+	t.Run("default_false_and_explicit_false_make_no_cloudflare_call", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			data map[string]interface{}
+		}{
+			{
+				name: "omitted",
+				data: map[string]interface{}{
+					"cloudflare_account_id":     testAccountID,
+					"cloudflare_api_token":      "acct-token",
+					"cloudflare_user_api_token": "user-token",
+				},
+			},
+			{
+				name: "explicit_false",
+				data: map[string]interface{}{
+					"cloudflare_account_id":     testAccountID,
+					"cloudflare_api_token":      "acct-token",
+					"cloudflare_user_api_token": "user-token",
+					"verify_connection":         false,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					writeEnvelope(w, http.StatusOK, listOK)
+				}))
+				defer srv.Close()
+
+				b, storage := newTestBackendWithAPI(t, srv.URL)
+				resp, err := b.HandleRequest(context.Background(), &logical.Request{
+					Operation: logical.CreateOperation,
+					Path:      "config",
+					Storage:   storage,
+					Data:      tc.data,
+				})
+				if err != nil || (resp != nil && resp.IsError()) {
+					t.Fatalf("config create: err=%v resp=%v", err, resp)
+				}
+				if got := calls.Load(); got != 0 {
+					t.Fatalf("cloudflare calls = %d, want 0", got)
+				}
+			})
+		}
+	})
+
+	t.Run("checks_page_1_per_static_token_and_never_stores_or_returns_flag", func(t *testing.T) {
+		var mu sync.Mutex
+		type reqRecord struct {
+			method string
+			path   string
+			page   string
+			auth   string
+		}
+		var reqs []reqRecord
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			reqs = append(reqs, reqRecord{
+				method: r.Method,
+				path:   r.URL.Path,
+				page:   r.URL.Query().Get("page"),
+				auth:   r.Header.Get("Authorization"),
+			})
+			mu.Unlock()
+			writeEnvelope(w, http.StatusOK, listOK)
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+		b, storage := newTestBackendWithAPI(t, srv.URL)
+
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.CreateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"cloudflare_account_id":     testAccountID,
+				"cloudflare_api_token":      "acct-good-token",
+				"cloudflare_user_api_token": "user-good-token",
+				"verify_connection":         true,
+			},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("config create: err=%v resp=%v", err, resp)
+		}
+		if resp != nil && len(resp.Warnings) > 0 {
+			t.Fatalf("unexpected warnings for static tokens: %v", resp.Warnings)
+		}
+
+		// Exactly one page-1 call per static token, even though total_pages is 3.
+		mu.Lock()
+		gotReqs := append([]reqRecord(nil), reqs...)
+		mu.Unlock()
+		if len(gotReqs) != 2 {
+			t.Fatalf("got %d requests (%+v), want 2", len(gotReqs), gotReqs)
+		}
+		if gotReqs[0].method != http.MethodGet || gotReqs[0].path != "/accounts/"+testAccountID+"/tokens" || gotReqs[0].page != "1" || gotReqs[0].auth != "Bearer acct-good-token" {
+			t.Fatalf("account request = %+v", gotReqs[0])
+		}
+		if gotReqs[1].method != http.MethodGet || gotReqs[1].path != "/user/tokens" || gotReqs[1].page != "1" || gotReqs[1].auth != "Bearer user-good-token" {
+			t.Fatalf("user request = %+v", gotReqs[1])
+		}
+
+		// verify_connection must never appear on read or in storage.
+		readResp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "config",
+			Storage:   storage,
+		})
+		if err != nil || readResp == nil {
+			t.Fatalf("config read: err=%v resp=%v", err, readResp)
+		}
+		if _, exists := readResp.Data["verify_connection"]; exists {
+			t.Fatalf("verify_connection appeared in config read: %#v", readResp.Data)
+		}
+		entry, err := storage.Get(ctx, configStoragePath)
+		if err != nil || entry == nil {
+			t.Fatalf("storage get: err=%v entry=%v", err, entry)
+		}
+		if strings.Contains(string(entry.Value), "verify_connection") {
+			t.Fatalf("verify_connection persisted in storage: %s", entry.Value)
+		}
+
+		// Partial update of non-credential field with verify_connection=true still
+		// checks the merged static tokens from storage.
+		mu.Lock()
+		reqs = nil
+		mu.Unlock()
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"ttl":               120,
+				"verify_connection": true,
+			},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("config update: err=%v resp=%v", err, resp)
+		}
+		mu.Lock()
+		updateCount := len(reqs)
+		mu.Unlock()
+		if updateCount != 2 {
+			t.Fatalf("update checked %d tokens, want 2", updateCount)
+		}
+	})
+
+	t.Run("bad_token_names_context_sanitizes_errors_and_leaves_storage_unchanged", func(t *testing.T) {
+		const (
+			badAccountToken = "secret-bad-account-token-sentinel"
+			badUserToken    = "secret-bad-user-token-sentinel"
+			upstreamMsg     = "UPSTREAM-ERROR-TEXT-MUST-NOT-LEAK"
+		)
+
+		cases := []struct {
+			name        string
+			data        map[string]interface{}
+			wantContext string
+			wantCode    string
+			badTokens   []string
+			nonJSON     bool
+		}{
+			{
+				name: "bad_account_token_json_error",
+				data: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  badAccountToken,
+					"verify_connection":     true,
+				},
+				wantContext: "account",
+				wantCode:    "code 10000",
+				badTokens:   []string{badAccountToken},
+			},
+			{
+				name: "bad_user_token_when_account_succeeds",
+				data: map[string]interface{}{
+					"cloudflare_account_id":     testAccountID,
+					"cloudflare_api_token":      "good-acct-token",
+					"cloudflare_user_api_token": badUserToken,
+					"verify_connection":         true,
+				},
+				wantContext: "user",
+				wantCode:    "code 9109",
+				badTokens:   []string{badUserToken, "good-acct-token"},
+			},
+			{
+				name: "bad_account_token_non_json_body",
+				data: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  badAccountToken,
+					"verify_connection":     true,
+				},
+				wantContext: "account",
+				badTokens:   []string{badAccountToken},
+				nonJSON:     true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.Header.Get("Authorization") {
+					case "Bearer good-acct-token":
+						writeEnvelope(w, http.StatusOK, listOK)
+					case "Bearer " + badAccountToken:
+						if tc.nonJSON {
+							w.WriteHeader(http.StatusBadGateway)
+							_, _ = w.Write([]byte(upstreamMsg + " " + badAccountToken + " " + testAccountID))
+							return
+						}
+						writeEnvelope(w, http.StatusUnauthorized, `{"success":false,"errors":[{"code":10000,"message":"`+upstreamMsg+` `+badAccountToken+` `+testAccountID+`"}]}`)
+					case "Bearer " + badUserToken:
+						writeEnvelope(w, http.StatusForbidden, `{"success":false,"errors":[{"code":9109,"message":"`+upstreamMsg+` `+badUserToken+`"}]}`)
+					default:
+						writeEnvelope(w, http.StatusUnauthorized, `{"success":false,"errors":[{"code":10000,"message":"unexpected"}]}`)
+					}
+				}))
+				defer srv.Close()
+
+				ctx := context.Background()
+				b, storage := newTestBackendWithAPI(t, srv.URL)
+
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.CreateOperation,
+					Path:      "config",
+					Storage:   storage,
+					Data:      tc.data,
+				})
+				if err == nil {
+					t.Fatalf("expected error, got resp=%#v", resp)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, tc.wantContext) {
+					t.Fatalf("error %q does not name context %q", msg, tc.wantContext)
+				}
+				if tc.wantCode != "" && !strings.Contains(msg, tc.wantCode) {
+					t.Fatalf("error %q missing %q", msg, tc.wantCode)
+				}
+				for _, forbidden := range append([]string{upstreamMsg, testAccountID, srv.URL}, tc.badTokens...) {
+					if strings.Contains(msg, forbidden) {
+						t.Fatalf("error %q leaked forbidden substring %q", msg, forbidden)
+					}
+				}
+
+				// Storage must remain empty on failed create.
+				entry, getErr := storage.Get(ctx, configStoragePath)
+				if getErr != nil {
+					t.Fatalf("storage get: %v", getErr)
+				}
+				if entry != nil {
+					t.Fatalf("expected no stored config after failed verify, got %s", entry.Value)
+				}
+			})
+		}
+	})
+
+	t.Run("bad_token_update_leaves_existing_config_and_oauth_grant_unchanged", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeEnvelope(w, http.StatusUnauthorized, `{"success":false,"errors":[{"code":10000,"message":"bad token"}]}`)
+		}))
+		defer srv.Close()
+
+		t.Run("switching_off_oauth_to_bad_static_token", func(t *testing.T) {
+			ctx := context.Background()
+			oauth := newFakeOAuthServer(t)
+			b, storage, _ := newOAuthTestBackend(t, srv.URL, oauth)
+			authorizeOAuth(t, b, storage)
+
+			origGrant := storedRefreshToken(t, storage)
+			if origGrant == "" {
+				t.Fatal("expected stored oauth grant before update")
+			}
+
+			_, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data: map[string]interface{}{
+					"oauth_client_id":      "",
+					"cloudflare_api_token": "bad-static-token",
+					"verify_connection":    true,
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), "account") {
+				t.Fatalf("expected account verification error, got %v", err)
+			}
+
+			cfg, err := getConfig(ctx, storage)
+			if err != nil || cfg == nil {
+				t.Fatalf("getConfig: err=%v cfg=%v", err, cfg)
+			}
+			if !cfg.oauthEnabled() || cfg.APIToken != "" {
+				t.Fatalf("existing oauth config was mutated: %+v", cfg)
+			}
+			if got := storedRefreshToken(t, storage); got != origGrant {
+				t.Fatalf("oauth grant changed: got %q, want %q", got, origGrant)
+			}
+		})
+
+		t.Run("oauth_scope_change_with_bad_user_token", func(t *testing.T) {
+			ctx := context.Background()
+			oauth := newFakeOAuthServer(t)
+			b, storage, _ := newOAuthTestBackend(t, srv.URL, oauth)
+			authorizeOAuth(t, b, storage)
+
+			origGrant := storedRefreshToken(t, storage)
+
+			_, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data: map[string]interface{}{
+					"oauth_scopes":              "account-api-tokens.write",
+					"cloudflare_user_api_token": "bad-user-token",
+					"verify_connection":         true,
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), "user") {
+				t.Fatalf("expected user verification error, got %v", err)
+			}
+
+			cfg, err := getConfig(ctx, storage)
+			if err != nil || cfg == nil {
+				t.Fatalf("getConfig: err=%v cfg=%v", err, cfg)
+			}
+			if len(cfg.OAuthScopes) != 2 || cfg.UserAPIToken != "" {
+				t.Fatalf("existing oauth config was mutated: %+v", cfg)
+			}
+			if got := storedRefreshToken(t, storage); got != origGrant {
+				t.Fatalf("oauth grant changed: got %q, want %q", got, origGrant)
+			}
+		})
+	})
+
+	t.Run("oauth_mode_skips_account_with_warning_and_checks_user_token", func(t *testing.T) {
+		t.Run("oauth_only", func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				writeEnvelope(w, http.StatusOK, listOK)
+			}))
+			defer srv.Close()
+
+			ctx := context.Background()
+			b, storage := newTestBackendWithAPI(t, srv.URL)
+			data := oauthConfigData()
+			data["verify_connection"] = true
+
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data:      data,
+			})
+			if err != nil || resp == nil || resp.IsError() {
+				t.Fatalf("config create: err=%v resp=%#v", err, resp)
+			}
+			if got := calls.Load(); got != 0 {
+				t.Fatalf("cloudflare calls = %d, want 0 in oauth-only mode", got)
+			}
+			if len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "account") || !strings.Contains(resp.Warnings[0], "oauth") {
+				t.Fatalf("warnings = %#v, want account/oauth skip warning", resp.Warnings)
+			}
+			cfg, err := getConfig(ctx, storage)
+			if err != nil || cfg == nil || !cfg.oauthEnabled() {
+				t.Fatalf("oauth config not stored: err=%v cfg=%+v", err, cfg)
+			}
+		})
+
+		t.Run("oauth_with_static_user_token", func(t *testing.T) {
+			var mu sync.Mutex
+			var paths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				paths = append(paths, r.URL.Path)
+				mu.Unlock()
+				if r.Header.Get("Authorization") != "Bearer good-user-token" {
+					writeEnvelope(w, http.StatusUnauthorized, `{"success":false,"errors":[{"code":10000}]}`)
+					return
+				}
+				writeEnvelope(w, http.StatusOK, listOK)
+			}))
+			defer srv.Close()
+
+			ctx := context.Background()
+			b, storage := newTestBackendWithAPI(t, srv.URL)
+			data := oauthConfigData()
+			data["cloudflare_user_api_token"] = "good-user-token"
+			data["verify_connection"] = true
+
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data:      data,
+			})
+			if err != nil || resp == nil || resp.IsError() {
+				t.Fatalf("config create: err=%v resp=%#v", err, resp)
+			}
+			mu.Lock()
+			gotPaths := append([]string(nil), paths...)
+			mu.Unlock()
+			if len(gotPaths) != 1 || gotPaths[0] != "/user/tokens" {
+				t.Fatalf("called paths = %v, want [/user/tokens]", gotPaths)
+			}
+			if len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "account") {
+				t.Fatalf("warnings = %#v, want account skip warning", resp.Warnings)
+			}
+			cfg, err := getConfig(ctx, storage)
+			if err != nil || cfg == nil || cfg.UserAPIToken != "good-user-token" || !cfg.oauthEnabled() {
+				t.Fatalf("config not stored properly: err=%v cfg=%+v", err, cfg)
+			}
+		})
+	})
+
+	t.Run("releases_lock_during_cloudflare_call_allowing_role_write", func(t *testing.T) {
+		checkStarted := make(chan struct{})
+		releaseCheck := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(checkStarted)
+			<-releaseCheck
+			writeEnvelope(w, http.StatusOK, listOK)
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+		b, storage := newTestBackendWithAPI(t, srv.URL)
+
+		type result struct {
+			resp *logical.Response
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  "acct-token",
+					"verify_connection":     true,
+				},
+			})
+			done <- result{resp, err}
+		}()
+
+		select {
+		case <-checkStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for verify_connection Cloudflare call")
+		}
+
+		// Writing a role requires b.lock.Lock(); completing while verify_connection
+		// is blocked proves b.lock was released before the Cloudflare call.
+		roleDone := make(chan error, 1)
+		go func() {
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "role/concurrent",
+				Storage:   storage,
+				Data: map[string]interface{}{
+					"token_type": tokenTypeAccount,
+					"policies":   testPolicies,
+				},
+			})
+			if err == nil && resp != nil && resp.IsError() {
+				err = resp.Error()
+			}
+			roleDone <- err
+		}()
+
+		select {
+		case err := <-roleDone:
+			if err != nil {
+				close(releaseCheck)
+				t.Fatalf("concurrent role write failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			close(releaseCheck)
+			t.Fatal("role write blocked while verify_connection was waiting on Cloudflare")
+		}
+
+		close(releaseCheck)
+		res := <-done
+		if res.err != nil || (res.resp != nil && res.resp.IsError()) {
+			t.Fatalf("config create: err=%v resp=%v", res.err, res.resp)
+		}
+	})
+
+	t.Run("concurrent_credential_or_account_id_change_returns_409", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			initialConfig   map[string]interface{}
+			inFlightOp      logical.Operation
+			inFlightData    map[string]interface{}
+			concurrentOp    logical.Operation
+			concurrentData  map[string]interface{}
+			assertPersisted func(t *testing.T, cfg *cloudflareConfig)
+		}{
+			{
+				name: "api_token_changed",
+				initialConfig: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  "initial-token",
+				},
+				inFlightOp: logical.UpdateOperation,
+				inFlightData: map[string]interface{}{
+					"cloudflare_api_token": "verified-token",
+					"verify_connection":    true,
+				},
+				concurrentOp: logical.UpdateOperation,
+				concurrentData: map[string]interface{}{
+					"cloudflare_api_token": "concurrent-token",
+				},
+				assertPersisted: func(t *testing.T, cfg *cloudflareConfig) {
+					t.Helper()
+					if cfg == nil || cfg.APIToken != "concurrent-token" {
+						t.Fatalf("stored config = %+v, want APIToken=concurrent-token", cfg)
+					}
+				},
+			},
+			{
+				name: "account_id_changed",
+				initialConfig: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  "initial-token",
+				},
+				inFlightOp: logical.UpdateOperation,
+				inFlightData: map[string]interface{}{
+					"cloudflare_api_token": "verified-token",
+					"verify_connection":    true,
+				},
+				concurrentOp: logical.UpdateOperation,
+				concurrentData: map[string]interface{}{
+					"cloudflare_account_id": otherAccountID,
+				},
+				assertPersisted: func(t *testing.T, cfg *cloudflareConfig) {
+					t.Helper()
+					if cfg == nil || cfg.AccountID != otherAccountID || cfg.APIToken != "initial-token" {
+						t.Fatalf("stored config = %+v, want AccountID=%s APIToken=initial-token", cfg, otherAccountID)
+					}
+				},
+			},
+			{
+				name: "user_token_changed",
+				initialConfig: map[string]interface{}{
+					"cloudflare_account_id":     testAccountID,
+					"cloudflare_api_token":      "initial-token",
+					"cloudflare_user_api_token": "initial-user",
+				},
+				inFlightOp: logical.UpdateOperation,
+				inFlightData: map[string]interface{}{
+					"cloudflare_api_token": "verified-token",
+					"verify_connection":    true,
+				},
+				concurrentOp: logical.UpdateOperation,
+				concurrentData: map[string]interface{}{
+					"cloudflare_user_api_token": "concurrent-user",
+				},
+				assertPersisted: func(t *testing.T, cfg *cloudflareConfig) {
+					t.Helper()
+					if cfg == nil || cfg.UserAPIToken != "concurrent-user" || cfg.APIToken != "initial-token" {
+						t.Fatalf("stored config = %+v, want UserAPIToken=concurrent-user APIToken=initial-token", cfg)
+					}
+				},
+			},
+			{
+				name:          "concurrent_create_during_create",
+				initialConfig: nil,
+				inFlightOp:    logical.CreateOperation,
+				inFlightData: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  "verified-token",
+					"verify_connection":     true,
+				},
+				concurrentOp: logical.CreateOperation,
+				concurrentData: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  "winner-token",
+				},
+				assertPersisted: func(t *testing.T, cfg *cloudflareConfig) {
+					t.Helper()
+					if cfg == nil || cfg.APIToken != "winner-token" {
+						t.Fatalf("stored config = %+v, want APIToken=winner-token", cfg)
+					}
+				},
+			},
+			{
+				name: "concurrent_delete_during_update",
+				initialConfig: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  "initial-token",
+				},
+				inFlightOp: logical.UpdateOperation,
+				inFlightData: map[string]interface{}{
+					"cloudflare_api_token": "verified-token",
+					"verify_connection":    true,
+				},
+				concurrentOp:   logical.DeleteOperation,
+				concurrentData: nil,
+				assertPersisted: func(t *testing.T, cfg *cloudflareConfig) {
+					t.Helper()
+					if cfg != nil {
+						t.Fatalf("stored config = %+v, want nil after concurrent delete", cfg)
+					}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				checkStarted := make(chan struct{})
+				releaseCheck := make(chan struct{})
+				var startedOnce sync.Once
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					startedOnce.Do(func() { close(checkStarted) })
+					<-releaseCheck
+					writeEnvelope(w, http.StatusOK, listOK)
+				}))
+				defer srv.Close()
+
+				ctx := context.Background()
+				b, storage := newTestBackendWithAPI(t, srv.URL)
+				if tc.initialConfig != nil {
+					mustWrite(t, ctx, b, storage, "config", tc.initialConfig)
+				}
+
+				type result struct {
+					resp *logical.Response
+					err  error
+				}
+				done := make(chan result, 1)
+				go func() {
+					resp, err := b.HandleRequest(ctx, &logical.Request{
+						Operation: tc.inFlightOp,
+						Path:      "config",
+						Storage:   storage,
+						Data:      tc.inFlightData,
+					})
+					done <- result{resp, err}
+				}()
+
+				select {
+				case <-checkStarted:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for verify_connection Cloudflare call")
+				}
+
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: tc.concurrentOp,
+					Path:      "config",
+					Storage:   storage,
+					Data:      tc.concurrentData,
+				})
+				if err != nil || (resp != nil && resp.IsError()) {
+					close(releaseCheck)
+					t.Fatalf("concurrent config %s failed: err=%v resp=%v", tc.concurrentOp, err, resp)
+				}
+
+				close(releaseCheck)
+				res := <-done
+				if res.resp != nil {
+					t.Fatalf("expected nil response on 409 coded error, got %#v", res.resp)
+				}
+				var coded logical.HTTPCodedError
+				if !errors.As(res.err, &coded) || coded.Code() != http.StatusConflict {
+					t.Fatalf("expected HTTP 409 CodedError, got %T (%v)", res.err, res.err)
+				}
+
+				cfg, err := getConfig(ctx, storage)
+				if err != nil {
+					t.Fatalf("getConfig: %v", err)
+				}
+				tc.assertPersisted(t, cfg)
+			})
+		}
+	})
+
+	t.Run("concurrent_non_credential_change_remerges_without_409", func(t *testing.T) {
+		checkStarted := make(chan struct{})
+		releaseCheck := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(checkStarted)
+			<-releaseCheck
+			writeEnvelope(w, http.StatusOK, listOK)
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+		b, storage := newTestBackendWithAPI(t, srv.URL)
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+			"cloudflare_account_id": testAccountID,
+			"cloudflare_api_token":  "initial-token",
+		})
+
+		type result struct {
+			resp *logical.Response
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data: map[string]interface{}{
+					"cloudflare_api_token": "verified-token",
+					"verify_connection":    true,
+				},
+			})
+			done <- result{resp, err}
+		}()
+
+		select {
+		case <-checkStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for verify_connection Cloudflare call")
+		}
+
+		// Concurrent update to ttl and disable_periodic_tidy only (no credential or account ID change).
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"ttl":                   300,
+				"disable_periodic_tidy": true,
+			},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			close(releaseCheck)
+			t.Fatalf("concurrent non-credential update failed: err=%v resp=%v", err, resp)
+		}
+
+		close(releaseCheck)
+		res := <-done
+		if res.err != nil || (res.resp != nil && res.resp.IsError()) {
+			t.Fatalf("in-flight config update failed: err=%v resp=%v", res.err, res.resp)
+		}
+
+		cfg, err := getConfig(ctx, storage)
+		if err != nil || cfg == nil {
+			t.Fatalf("getConfig: err=%v cfg=%v", err, cfg)
+		}
+		if cfg.APIToken != "verified-token" {
+			t.Fatalf("APIToken = %q, want verified-token", cfg.APIToken)
+		}
+		if cfg.TTL != 300*time.Second || !cfg.DisablePeriodicTidy {
+			t.Fatalf("concurrent non-credential update was lost on re-merge: TTL=%v DisablePeriodicTidy=%v", cfg.TTL, cfg.DisablePeriodicTidy)
 		}
 	})
 }

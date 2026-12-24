@@ -18,6 +18,8 @@ This page lists the errors the plugin returns, what they mean and how to fix the
 | `configure account credentials (cloudflare_account_id + cloudflare_api_token) and/or a user credential (cloudflare_user_api_token)` | The write would leave the mount with no usable context. |
 | `ttl cannot exceed max_ttl` | Raise `max_ttl` or lower `ttl`. |
 | `cloudflare backend not configured; write to the config endpoint first` | The mount has no configuration. See [Configuration](configuration.md). |
+| `verifying account parent token: cloudflare API GET failed (...)` (or `user`) | `verify_connection=true` failed to list tokens with that parent token. Nothing was stored and any OAuth grant was kept. Check the token, account ID and token-read permissions; note that `verify_connection` proves a token can list tokens, not that it can mint. |
+| HTTP 409, `config credentials or account ID changed while verifying the connection; retry the write` | Another write or root rotation changed stored credentials or `cloudflare_account_id` while `verify_connection=true` was talking to Cloudflare. Nothing was stored. Read `cloudflare/config` and retry. |
 
 ## Minting
 
