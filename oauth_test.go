@@ -760,12 +760,20 @@ func TestOAuthTransientFailureKeepsAUsableAccessToken(t *testing.T) {
 	clk.Advance(55 * time.Minute) // five minutes of the access token left
 	oauth.setRespond(func(url.Values) (int, string) { return http.StatusServiceUnavailable, `busy` })
 
-	if _, err := b.HandleRequest(ctx, &logical.Request{
+	resp, err := b.HandleRequest(ctx, &logical.Request{
 		Operation: logical.UpdateOperation,
 		Path:      "tidy",
 		Storage:   storage,
-	}); err == nil {
-		t.Fatal("tidy must report the failed refresh on an account-only mount")
+	})
+	if err != nil {
+		t.Fatalf("tidy: %v", err)
+	}
+	assertTidyAcceptedResponse(t, resp)
+	waitForTidyDone(t, b)
+	status := readTidyStatus(t, b, storage)
+	targets := status["last_pass"].(map[string]any)["targets"].([]map[string]any)
+	if len(targets) != 1 || targets[0]["token_type"] != tokenTypeAccount || targets[0]["error"] == "" {
+		t.Fatalf("tidy must record the failed refresh on an account-only mount, got %#v", targets)
 	}
 	if n := len(oauth.requests("refresh_token")); n != 1 {
 		t.Fatalf("refreshes by tidy = %d, want 1", n)

@@ -1,8 +1,14 @@
 package cloudflaresecrets
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+
+	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
 var samplePermissionGroups = []permissionGroup{
@@ -32,17 +38,101 @@ func TestParsePolicies_Valid(t *testing.T) {
 
 func TestParsePolicies_Invalid(t *testing.T) {
 	cases := map[string]string{
-		"empty":            ``,
-		"not an array":     `{"permission_groups": []}`,
-		"no permissions":   `[{"resources": {"x": "*"}}]`,
-		"no resources":     `[{"permission_groups": [{"id": "a"}]}]`,
-		"pg without id/nm": `[{"permission_groups": [{}], "resources": {"x": "*"}}]`,
-		"bad effect":       `[{"effect": "maybe", "permission_groups": [{"id": "a"}], "resources": {"x": "*"}}]`,
+		"empty":                   ``,
+		"not an array":            `{"permission_groups": []}`,
+		"no permissions":          `[{"resources": {"x": "*"}}]`,
+		"no resources":            `[{"permission_groups": [{"id": "a"}]}]`,
+		"pg without id/nm":        `[{"permission_groups": [{}], "resources": {"x": "*"}}]`,
+		"blank id":                `[{"permission_groups": [{"id": ""}], "resources": {"x": "*"}}]`,
+		"whitespace id":           `[{"permission_groups": [{"id": "   "}], "resources": {"x": "*"}}]`,
+		"blank id with name":      `[{"permission_groups": [{"id": "", "name": "DNS Read"}], "resources": {"x": "*"}}]`,
+		"whitespace id with name": `[{"permission_groups": [{"id": " \t ", "name": "DNS Read"}], "resources": {"x": "*"}}]`,
+		"null id with name":       `[{"permission_groups": [{"id": null, "name": "DNS Read"}], "resources": {"x": "*"}}]`,
+		"blank name only":         `[{"permission_groups": [{"name": ""}], "resources": {"x": "*"}}]`,
+		"whitespace name only":    `[{"permission_groups": [{"name": "   "}], "resources": {"x": "*"}}]`,
+		"null name only":          `[{"permission_groups": [{"name": null}], "resources": {"x": "*"}}]`,
+		"unknown pg field":        `[{"permission_groups": [{"id": "a", "scopes": ["x"]}], "resources": {"x": "*"}}]`,
+		"bad effect":              `[{"effect": "maybe", "permission_groups": [{"id": "a"}], "resources": {"x": "*"}}]`,
 	}
 	for name, raw := range cases {
 		if _, err := parsePolicies(raw); err == nil {
 			t.Errorf("%s: expected error, got nil", name)
 		}
+	}
+}
+
+func TestParsePolicies_BlankNameWithValidID(t *testing.T) {
+	for _, raw := range []string{
+		`[{"permission_groups": [{"id": "pg-dns-read", "name": ""}], "resources": {"x": "*"}}]`,
+		`[{"permission_groups": [{"id": "pg-dns-read", "name": "   "}], "resources": {"x": "*"}}]`,
+		`[{"permission_groups": [{"id": "pg-dns-read", "name": null}], "resources": {"x": "*"}}]`,
+	} {
+		policies, err := parsePolicies(raw)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", raw, err)
+		}
+		pg := policies[0].PermissionGroups[0]
+		if pg.ID != "pg-dns-read" || pg.Name != "" {
+			t.Fatalf("%s: got %+v, want {ID:pg-dns-read Name:\"\"}", raw, pg)
+		}
+	}
+}
+
+func TestRoleWrite_BlankIDRejectedAndMakesNoCloudflareCall(t *testing.T) {
+	var cfCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cfCalls.Add(1)
+		t.Errorf("role write unexpectedly called Cloudflare: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	b, storage := newTestBackendWithAPI(t, srv.URL)
+	ctx := context.Background()
+	mustWrite(t, ctx, b, storage, "config", map[string]any{
+		"cloudflare_account_id": testAccountID,
+		"cloudflare_api_token":  "parent",
+	})
+
+	for name, policies := range map[string]string{
+		"empty_id_with_name":      `[{"permission_groups":[{"id":"","name":"DNS Read"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`,
+		"whitespace_id_with_name": `[{"permission_groups":[{"id":"  ","name":"DNS Read"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`,
+		"whitespace_name_only":    `[{"permission_groups":[{"name":"  "}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "role/" + name,
+				Storage:   storage,
+				Data:      map[string]any{"policies": policies},
+			})
+			if err != nil {
+				t.Fatalf("unexpected hard error: %v", err)
+			}
+			if resp == nil || !resp.IsError() {
+				t.Fatalf("expected error response for %s, got %v", name, resp)
+			}
+		})
+	}
+
+	mustWrite(t, ctx, b, storage, "role/good", map[string]any{
+		"policies": `[{"permission_groups":[{"id":"pg-dns-read","name":"  "}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`,
+	})
+	readResp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.ReadOperation,
+		Path:      "role/good",
+		Storage:   storage,
+	})
+	if err != nil || readResp == nil || readResp.IsError() {
+		t.Fatalf("read role/good: err=%v resp=%v", err, readResp)
+	}
+	storedPolicies := string(readResp.Data["policies"].(json.RawMessage))
+	if storedPolicies != `[{"effect":"allow","resources":{"com.cloudflare.api.account.`+testAccountID+`":"*"},"permission_groups":[{"id":"pg-dns-read"}]}]` {
+		t.Fatalf("unexpected canonical stored policies: %s", storedPolicies)
+	}
+
+	if got := cfCalls.Load(); got != 0 {
+		t.Fatalf("role writes made %d Cloudflare calls, want 0", got)
 	}
 }
 

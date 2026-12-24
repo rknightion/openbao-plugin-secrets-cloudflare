@@ -31,7 +31,7 @@ Read this before deploying `openbao-plugin-secrets-cloudflare` against a product
 | Actor | Paths / Surface | Capability |
 | --- | --- | --- |
 | (a) Credential consumers | `creds/<role>` (read / update) | Mint leased tokens from pre-defined roles |
-| (b) Role authors | `role/*` (create / update / read / list / delete) | Define `policies`, `account_id`, `request_ip_*`, `r2_s3_credentials`, TTLs |
+| (b) Role authors | `role/*` (create / update / read / list / delete), `permission-groups` (read) | Define `policies`, `account_id`, `request_ip_*`, `r2_s3_credentials`, TTLs, and discover Cloudflare permission group IDs |
 | (c) Mount administrators | `config`, `config/rotate-root`, `config/oauth/start`, `tidy`, `tidy/status` | Manage parent credentials, rotate root token, start an OAuth authorization, trigger/inspect tidy |
 | (d) Unauthenticated listener reachers | `info`, `metrics`, `config/oauth/callback` | Read build metadata and Prometheus counters without an OpenBao token; reach the OAuth callback, which acts only on the `state` of an authorization a mount administrator started |
 | (e) Catalog administrators | `sys/plugins/catalog` / server environment | Control the plugin binary, `CLOUDFLARE_API_BASE_URL` and `CLOUDFLARE_OAUTH_BASE_URL` |
@@ -88,6 +88,10 @@ path "cloudflare/role/*" {
   capabilities = ["create", "read", "update", "delete", "list"]
 }
 
+path "cloudflare/permission-groups" {
+  capabilities = ["read"]
+}
+
 path "cloudflare/tidy" {
   capabilities = ["update"]
 }
@@ -102,6 +106,10 @@ Example OpenBao ACL policy for **role authors** (near-account-root; restrict tig
 ```hcl
 path "cloudflare/role/*" {
   capabilities = ["create", "read", "update", "delete", "list"]
+}
+
+path "cloudflare/permission-groups" {
+  capabilities = ["read"]
 }
 
 path "cloudflare/tidy/status" {
@@ -163,7 +171,7 @@ When a role sets `r2_s3_credentials=true`, `r2_access_key_id` equals `token_id` 
 
 - **WAL-backed root rotation**: `config/rotate-root` requires a top-level parent token (Probes 1, 2, 8: sub-tokens cannot hold `API Tokens Write`, while top-level parent tokens can roll their own value). Before calling Cloudflare, the plugin writes a `rotate-root` WAL entry so a non-writable storage backend aborts cleanly before invalidating the old secret. If OpenBao crashes after Cloudflare rolls the value and before storage persists it, the plugin verifies the stored token against Cloudflare once the entry is at least five minutes old, and logs a `CRITICAL` error on every rollback pass until an administrator creates a fresh top-level parent token in the Cloudflare dashboard and writes it to `cloudflare/config`.
 - **OAuth mode has no `rotate-root` and no WAL**: with an OAuth grant there is no parent token to roll, so `config/rotate-root` rejects `token_type=account`. The grant is replaced by a new consent through `config/oauth/start`. A refresh may rotate the refresh token; the plugin persists the new one before it uses the access token and fails the operation if it cannot. A write-ahead log would not help here: a rotated refresh token that was never received cannot be recovered by any later step, and the recovery is the same either way.
-- **Losing the OAuth grant**: the grant ends when it is revoked at Cloudflare, when the OAuth client is removed, or when a refresh succeeded at Cloudflare and its response was lost. The plugin then removes the stored refresh token (`oauth_authorized` reads `false`), `creds` fails with an error that names `config/oauth/start`, and tidy passes have no account targets. Only a person can restore it, by consenting again. Lease revocation in that state behaves as it does without a parent credential (next point): the lease is cleared and the token ends at `expires_on`. A token endpoint that is unreachable, answers with a server error or refuses the client itself (a changed client secret, say) is different: mints and lease revocations fail and are retried, and the stored grant is kept.
+- **Losing the OAuth grant**: the grant ends when it is revoked at Cloudflare, when the OAuth client is removed, or when a refresh succeeded at Cloudflare and its response was lost. The plugin then removes the stored refresh token (`oauth_authorized` reads `false`), `creds` fails with an error that names `config/oauth/start`, and each tidy pass (including hourly periodic passes on a mount that has never been authorised) records one failed `account` target with a scrubbed error and an `error` outcome in `openbao_cloudflare_tidy_runs_total` while still running any `user` target. Only a person can restore the grant, by consenting again; set `disable_periodic_tidy=true` if an unauthorised mount should not run hourly passes. Lease revocation in that state behaves as it does without a parent credential (next point): the lease is cleared and the token ends at `expires_on`. A token endpoint that is unreachable, answers with a server error or refuses the client itself (a changed client secret, say) is different: mints and lease revocations fail and are retried, the stored grant is kept, and a failed tidy refresh records the account error once for that hour.
 - **Deleting `config` before disabling the mount**: if `config` is deleted (or a token context's parent credential is removed) while leases remain active, subsequent lease revocation logs a warning, skips the Cloudflare API delete call (recording `skipped_no_config` on `openbao_cloudflare_revoke_total`), and clears the OpenBao lease instead of wedging mount disable. The Cloudflare token still expires at `expires_on` and is deleted if tidy runs later on a reconfigured mount.
 
 ### 7. Environment variables that redirect the plugin
@@ -190,3 +198,5 @@ The plugin reads `CLOUDFLARE_API_BASE_URL` from the plugin process environment t
 - **No cross-site trigger.** `config/oauth/start` needs an OpenBao token, which a browser sends as a header and never on its own, so another site cannot start an authorization.
 
 The callback only needs to be reachable from the browser that approves the consent. Where it is exposed more widely, it can be restricted at the reverse proxy like `info` and `metrics`.
+
+`permission-groups` is not in the unauthenticated list: callers need an OpenBao token with `read` access. It calls Cloudflare with the configured parent credential (API token or OAuth grant) and scrubs upstream Cloudflare error text just like `creds`.

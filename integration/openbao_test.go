@@ -146,7 +146,8 @@ func (f *fakeCloudflare) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens/permission_groups"):
 		envelope(w, http.StatusOK, fmt.Sprintf(
-			`[{"id":%q,"name":"DNS Read"},{"id":%q,"name":"Zone Read"}]`, pgDNSReadID, pgZoneReadID))
+			`[{"id":%q,"name":"DNS Read","scopes":["com.cloudflare.api.account.zone"],"is_selectable":true},{"id":%q,"name":"Zone Read","scopes":["com.cloudflare.api.account.zone"],"is_selectable":true}]`,
+			pgDNSReadID, pgZoneReadID))
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens/verify"):
 		envelope(w, http.StatusOK, fmt.Sprintf(`{"id":%q,"status":"active"}`, f.parentID))
 	case r.Method == http.MethodPut && rollPath.MatchString(r.URL.Path):
@@ -638,6 +639,13 @@ func TestOpenBao(t *testing.T) {
 			t.Fatalf("expected CIDR rejection, got %v", err)
 		}
 
+		_, err = logical.Write("cloudflare/role/bad", map[string]any{
+			"policies": `[{"permission_groups":[{"id":"  ","name":"DNS Read"}],"resources":{"a":"*"}}]`,
+		})
+		if err == nil || !strings.Contains(err.Error(), "blank") {
+			t.Fatalf("expected blank id rejection, got %v", err)
+		}
+
 		// One group by id, one by (case-insensitive) name to exercise live resolution.
 		_, err = logical.Write("cloudflare/role/dns", map[string]any{
 			"policies": fmt.Sprintf(
@@ -678,8 +686,9 @@ func TestOpenBao(t *testing.T) {
 
 		// The create request must carry resolved IDs only.
 		body, _ := json.Marshal(fake.last()["policies"])
-		if !strings.Contains(string(body), pgZoneReadID) || strings.Contains(string(body), "Zone Read") {
-			t.Fatalf("permission group name was not resolved to an id: %s", body)
+		if !strings.Contains(string(body), pgZoneReadID) || strings.Contains(string(body), "Zone Read") ||
+			strings.Contains(string(body), "scopes") || strings.Contains(string(body), "is_selectable") {
+			t.Fatalf("permission group payload was not restricted to id: %s", body)
 		}
 
 		fatalIf(t, sys.RevokeWithContext(ctx, resp.LeaseID), "lease revoke")
@@ -802,11 +811,75 @@ func TestOpenBao(t *testing.T) {
 			Paths map[string]any `json:"paths"`
 		}
 		fatalIf(t, json.NewDecoder(raw.Body).Decode(&spec), "decode openapi")
-		for _, p := range []string{"/cloudflare/config", "/cloudflare/creds/{name}", "/cloudflare/config/rotate-root"} {
+		for _, p := range []string{"/cloudflare/config", "/cloudflare/creds/{name}", "/cloudflare/config/rotate-root", "/cloudflare/permission-groups"} {
 			if _, ok := spec.Paths[p]; !ok {
 				t.Fatalf("openapi is missing %s", p)
 			}
 		}
+	})
+
+	t.Run("permission-groups discovery: auth, account, user, filter and unconfigured", func(t *testing.T) {
+		// Anonymous requests must be denied.
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baoAddr+"/v1/cloudflare/permission-groups", nil)
+		fatalIf(t, err, "build anonymous permission-groups request")
+		res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		fatalIf(t, err, "GET anonymous permission-groups")
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Fatalf("anonymous GET permission-groups status = %d, want 403", res.StatusCode)
+		}
+
+		// Account context (default) returns id, name, scopes, is_selectable.
+		resp, err := logical.Read("cloudflare/permission-groups")
+		fatalIf(t, err, "read permission-groups")
+		if resp.Data["token_type"] != "account" {
+			t.Fatalf("token_type = %v, want account", resp.Data["token_type"])
+		}
+		groups, ok := resp.Data["permission_groups"].([]any)
+		if !ok || len(groups) != 2 {
+			t.Fatalf("unexpected permission_groups: %#v", resp.Data)
+		}
+		first, _ := groups[0].(map[string]any)
+		if first["id"] != pgDNSReadID || first["name"] != "DNS Read" || first["is_selectable"] != true {
+			t.Fatalf("unexpected first permission group: %#v", first)
+		}
+		if scopes, _ := first["scopes"].([]any); len(scopes) != 1 || scopes[0] != "com.cloudflare.api.account.zone" {
+			t.Fatalf("unexpected first permission group scopes: %#v", first["scopes"])
+		}
+
+		// Local case-insensitive substring filter on name.
+		filtered, err := logical.ReadWithData("cloudflare/permission-groups", map[string][]string{"name": {"zone"}})
+		fatalIf(t, err, "read filtered permission-groups")
+		filteredGroups, _ := filtered.Data["permission_groups"].([]any)
+		if len(filteredGroups) != 1 || filteredGroups[0].(map[string]any)["id"] != pgZoneReadID {
+			t.Fatalf("filtered permission_groups = %#v, want only %s", filteredGroups, pgZoneReadID)
+		}
+
+		// Unconfigured mount returns the existing backend-not-configured error.
+		_, err = logical.Read("cloudflare-b/permission-groups")
+		if err == nil || !strings.Contains(err.Error(), "cloudflare backend not configured") {
+			t.Fatalf("unconfigured permission-groups err = %v, want backend not configured", err)
+		}
+
+		// User context on a dedicated mount returns user groups.
+		const userMount = "cloudflare-user"
+		fatalIf(t, sys.MountWithContext(ctx, userMount, &api.MountInput{
+			Type:   pluginName,
+			Config: api.MountConfigInput{PluginVersion: pluginVersion},
+		}), "user mount")
+		_, err = logical.Write(userMount+"/config", map[string]any{
+			"cloudflare_user_api_token": fake.liveParent(),
+		})
+		fatalIf(t, err, "user config write")
+		userResp, err := logical.ReadWithData(userMount+"/permission-groups", map[string][]string{"token_type": {"user"}})
+		fatalIf(t, err, "read user permission-groups")
+		if userResp.Data["token_type"] != "user" {
+			t.Fatalf("user token_type = %v, want user", userResp.Data["token_type"])
+		}
+		if userGroups, _ := userResp.Data["permission_groups"].([]any); len(userGroups) != 2 {
+			t.Fatalf("user permission_groups = %#v, want 2", userResp.Data)
+		}
+		fatalIf(t, sys.UnmountWithContext(ctx, userMount), "unmount user mount")
 	})
 
 	t.Run("tidy deletes only expired obao- tokens", func(t *testing.T) {
@@ -1026,7 +1099,13 @@ func TestOpenBao(t *testing.T) {
 	})
 
 	t.Run("oauth: mint, lease revoke and tidy use the grant", func(t *testing.T) {
-		_, err := logical.Write(oauthMount+"/role/r2", map[string]any{
+		pgResp, err := logical.Read(oauthMount + "/permission-groups")
+		fatalIf(t, err, "oauth permission-groups")
+		if pgGroups, _ := pgResp.Data["permission_groups"].([]any); len(pgGroups) != 2 {
+			t.Fatalf("oauth permission_groups = %#v, want 2", pgResp.Data)
+		}
+
+		_, err = logical.Write(oauthMount+"/role/r2", map[string]any{
 			"policies": fmt.Sprintf(`[{"permission_groups":[{"id":%q}],"resources":{"a":"*"}}]`, pgDNSReadID),
 			"ttl":      "5m",
 		})
