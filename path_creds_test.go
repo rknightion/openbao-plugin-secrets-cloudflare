@@ -630,3 +630,527 @@ func TestCredsLeaseBoundsFollowMountMaximum(t *testing.T) {
 		})
 	}
 }
+
+// TestCredsMintLock verifies that mint admission locking is scoped per
+// Cloudflare token allocation (account ID or user context), honors context
+// cancellation while queued without calling Cloudflare, and keeps same-scope
+// mints serialized across distinct roles.
+func TestCredsMintLock(t *testing.T) {
+	const (
+		accountA  = testAccountID
+		accountB  = "fedcba9876543210fedcba9876543210"
+		policiesA = `[{"permission_groups":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"resources":{"com.cloudflare.api.account.` + accountA + `":"*"}}]`
+		policiesB = `[{"permission_groups":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"resources":{"com.cloudflare.api.account.` + accountB + `":"*"}}]`
+	)
+
+	type mintResult struct {
+		resp *logical.Response
+		err  error
+	}
+
+	t.Run("independent_account_completes_while_account_count_blocked", func(t *testing.T) {
+		accountAInCount := make(chan struct{})
+		releaseAccountA := make(chan struct{})
+		var inCountOnce sync.Once
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseAccountA) }) }
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/accounts/"+accountA+"/tokens":
+				inCountOnce.Do(func() { close(accountAInCount) })
+				select {
+				case <-releaseAccountA:
+				case <-r.Context().Done():
+					return
+				}
+				writeTokenCountEnvelope(w, 0)
+			case r.Method == http.MethodPost && r.URL.Path == "/accounts/"+accountA+"/tokens":
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-a","value":"val-a","name":"obao-acct-a-1"}}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/accounts/"+accountB+"/tokens":
+				writeTokenCountEnvelope(w, 0)
+			case r.Method == http.MethodPost && r.URL.Path == "/accounts/"+accountB+"/tokens":
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-b","value":"val-b","name":"obao-acct-b-1"}}`)
+			default:
+				writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+			}
+		}))
+		defer srv.Close()
+
+		b, storage := newTestBackendWithAPI(t, srv.URL)
+		ctx := context.Background()
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+			"cloudflare_account_id": accountA,
+			"cloudflare_api_token":  "parent",
+		})
+		mustWrite(t, ctx, b, storage, "role/acct-a", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"account_id": accountA,
+			"policies":   policiesA,
+		})
+		mustWrite(t, ctx, b, storage, "role/acct-b", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"account_id": accountB,
+			"policies":   policiesB,
+		})
+
+		var wg sync.WaitGroup
+		defer func() {
+			release()
+			wg.Wait()
+		}()
+
+		resA := make(chan mintResult, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/acct-a",
+				Storage:   storage,
+			})
+			resA <- mintResult{resp: resp, err: err}
+		}()
+
+		select {
+		case <-accountAInCount:
+		case <-time.After(2 * time.Second):
+			t.Fatal("account A mint did not reach count request")
+		}
+
+		resB := make(chan mintResult, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/acct-b",
+				Storage:   storage,
+			})
+			resB <- mintResult{resp: resp, err: err}
+		}()
+
+		var gotB mintResult
+		select {
+		case gotB = <-resB:
+		case <-time.After(1 * time.Second):
+			t.Fatal("mint for account B did not complete while account A count was blocked")
+		}
+		if gotB.err != nil || gotB.resp == nil || gotB.resp.Secret == nil || gotB.resp.IsError() {
+			t.Fatalf("account B mint failed: err=%v resp=%v", gotB.err, gotB.resp)
+		}
+		if gotB.resp.Data["token_id"] != "tok-b" {
+			t.Fatalf("account B token_id = %v, want tok-b", gotB.resp.Data["token_id"])
+		}
+
+		release()
+		gotA := <-resA
+		if gotA.err != nil || gotA.resp == nil || gotA.resp.Secret == nil || gotA.resp.IsError() {
+			t.Fatalf("account A mint failed: err=%v resp=%v", gotA.err, gotA.resp)
+		}
+		if gotA.resp.Data["token_id"] != "tok-a" {
+			t.Fatalf("account A token_id = %v, want tok-a", gotA.resp.Data["token_id"])
+		}
+	})
+
+	t.Run("user_scope_completes_while_account_count_blocked", func(t *testing.T) {
+		accountAInCount := make(chan struct{})
+		releaseAccountA := make(chan struct{})
+		var inCountOnce sync.Once
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseAccountA) }) }
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/accounts/"+accountA+"/tokens":
+				inCountOnce.Do(func() { close(accountAInCount) })
+				select {
+				case <-releaseAccountA:
+				case <-r.Context().Done():
+					return
+				}
+				writeTokenCountEnvelope(w, 0)
+			case r.Method == http.MethodPost && r.URL.Path == "/accounts/"+accountA+"/tokens":
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-a","value":"val-a","name":"obao-acct-a-1"}}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/user/tokens":
+				writeTokenCountEnvelope(w, 0)
+			case r.Method == http.MethodPost && r.URL.Path == "/user/tokens":
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-u","value":"val-u","name":"obao-user-r-1"}}`)
+			default:
+				writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+			}
+		}))
+		defer srv.Close()
+
+		b, storage := newTestBackendWithAPI(t, srv.URL)
+		ctx := context.Background()
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+			"cloudflare_account_id":     accountA,
+			"cloudflare_api_token":      "account-parent",
+			"cloudflare_user_api_token": "user-parent",
+		})
+		mustWrite(t, ctx, b, storage, "role/acct-a", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   policiesA,
+		})
+		mustWrite(t, ctx, b, storage, "role/user-r", map[string]interface{}{
+			"token_type": tokenTypeUser,
+			"policies":   testPoliciesUser,
+		})
+
+		var wg sync.WaitGroup
+		defer func() {
+			release()
+			wg.Wait()
+		}()
+
+		resA := make(chan mintResult, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/acct-a",
+				Storage:   storage,
+			})
+			resA <- mintResult{resp: resp, err: err}
+		}()
+
+		select {
+		case <-accountAInCount:
+		case <-time.After(2 * time.Second):
+			t.Fatal("account A mint did not reach count request")
+		}
+
+		resUser := make(chan mintResult, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/user-r",
+				Storage:   storage,
+			})
+			resUser <- mintResult{resp: resp, err: err}
+		}()
+
+		var gotUser mintResult
+		select {
+		case gotUser = <-resUser:
+		case <-time.After(1 * time.Second):
+			t.Fatal("mint for user scope did not complete while account A count was blocked")
+		}
+		if gotUser.err != nil || gotUser.resp == nil || gotUser.resp.Secret == nil || gotUser.resp.IsError() {
+			t.Fatalf("user mint failed: err=%v resp=%v", gotUser.err, gotUser.resp)
+		}
+		if gotUser.resp.Data["token_id"] != "tok-u" {
+			t.Fatalf("user token_id = %v, want tok-u", gotUser.resp.Data["token_id"])
+		}
+
+		release()
+		gotA := <-resA
+		if gotA.err != nil || gotA.resp == nil || gotA.resp.Secret == nil || gotA.resp.IsError() {
+			t.Fatalf("account A mint failed: err=%v resp=%v", gotA.err, gotA.resp)
+		}
+	})
+
+	t.Run("queued_mint_honors_context_cancellation", func(t *testing.T) {
+		var (
+			listCalls   atomic.Int32
+			createCalls atomic.Int32
+		)
+		holderInCount := make(chan struct{})
+		releaseHolder := make(chan struct{})
+		var inCountOnce sync.Once
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseHolder) }) }
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/accounts/"+accountA+"/tokens":
+				n := listCalls.Add(1)
+				if n == 1 {
+					inCountOnce.Do(func() { close(holderInCount) })
+					select {
+					case <-releaseHolder:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				writeTokenCountEnvelope(w, 0)
+			case r.Method == http.MethodPost && r.URL.Path == "/accounts/"+accountA+"/tokens":
+				n := createCalls.Add(1)
+				writeEnvelope(w, http.StatusOK, fmt.Sprintf(
+					`{"success":true,"result":{"id":"tok-%d","value":"val-%d","name":"obao-r-%d"}}`, n, n, n,
+				))
+			default:
+				writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+			}
+		}))
+		defer srv.Close()
+
+		b, storage := newTestBackendWithAPI(t, srv.URL)
+		ctx := context.Background()
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+			"cloudflare_account_id": accountA,
+			"cloudflare_api_token":  "parent",
+		})
+		mustWrite(t, ctx, b, storage, "role/r", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   policiesA,
+		})
+
+		var wg sync.WaitGroup
+		defer func() {
+			release()
+			wg.Wait()
+		}()
+
+		holderRes := make(chan mintResult, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/r",
+				Storage:   storage,
+			})
+			holderRes <- mintResult{resp: resp, err: err}
+		}()
+
+		select {
+		case <-holderInCount:
+		case <-time.After(2 * time.Second):
+			t.Fatal("holder mint did not reach count request")
+		}
+
+		// Case 1: queued mint cancelled by deadline while holder is blocked.
+		deadlineCtx, cancelDeadline := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancelDeadline()
+		deadlineRes := make(chan mintResult, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := b.HandleRequest(deadlineCtx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/r",
+				Storage:   storage,
+			})
+			deadlineRes <- mintResult{resp: resp, err: err}
+		}()
+
+		var gotDeadline mintResult
+		select {
+		case gotDeadline = <-deadlineRes:
+		case <-time.After(1 * time.Second):
+			t.Fatal("queued mint did not return after context cancellation while holder remained blocked")
+		}
+		if !errors.Is(gotDeadline.err, context.DeadlineExceeded) {
+			t.Fatalf("queued mint err = %v, want %v", gotDeadline.err, context.DeadlineExceeded)
+		}
+		if gotDeadline.resp != nil {
+			t.Fatalf("queued mint returned response %#v, want nil", gotDeadline.resp)
+		}
+
+		// Case 2: queued mint explicitly cancelled while holder is blocked.
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		cancelTimer := time.AfterFunc(50*time.Millisecond, cancel)
+		defer cancelTimer.Stop()
+
+		cancelRes := make(chan mintResult, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := b.HandleRequest(cancelCtx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/r",
+				Storage:   storage,
+			})
+			cancelRes <- mintResult{resp: resp, err: err}
+		}()
+
+		var gotCancel mintResult
+		select {
+		case gotCancel = <-cancelRes:
+		case <-time.After(1 * time.Second):
+			t.Fatal("queued mint did not return after explicit context cancel while holder remained blocked")
+		}
+		if !errors.Is(gotCancel.err, context.Canceled) {
+			t.Fatalf("cancelled queued mint err = %v, want %v", gotCancel.err, context.Canceled)
+		}
+		if gotCancel.resp != nil {
+			t.Fatalf("cancelled queued mint returned response %#v, want nil", gotCancel.resp)
+		}
+
+		// Neither cancelled waiter may have triggered a Cloudflare count or create.
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("list calls while holder blocked = %d, want 1", got)
+		}
+		if got := createCalls.Load(); got != 0 {
+			t.Fatalf("create calls while holder blocked = %d, want 0", got)
+		}
+
+		release()
+		gotHolder := <-holderRes
+		if gotHolder.err != nil || gotHolder.resp == nil || gotHolder.resp.Secret == nil || gotHolder.resp.IsError() {
+			t.Fatalf("holder mint failed: err=%v resp=%v", gotHolder.err, gotHolder.resp)
+		}
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("list calls after holder completed = %d, want 1", got)
+		}
+		if got := createCalls.Load(); got != 1 {
+			t.Fatalf("create calls after holder completed = %d, want 1", got)
+		}
+
+		// A subsequent mint on the same scope must succeed (lock was not wedged).
+		nextResp, nextErr := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+		})
+		if nextErr != nil || nextResp == nil || nextResp.Secret == nil || nextResp.IsError() {
+			t.Fatalf("subsequent mint failed: err=%v resp=%v", nextErr, nextResp)
+		}
+		if listCalls.Load() != 2 || createCalls.Load() != 2 {
+			t.Fatalf("after subsequent mint: list_calls=%d create_calls=%d, want 2/2", listCalls.Load(), createCalls.Load())
+		}
+	})
+
+	t.Run("same_account_different_roles_stay_serial", func(t *testing.T) {
+		var (
+			totalCount  atomic.Int32
+			createCalls atomic.Int32
+			listCalls   atomic.Int32
+			firstDone   = make(chan struct{})
+			secondList  = make(chan struct{})
+		)
+		totalCount.Store(accountTokenSafetyBudget - 1)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/accounts/"+accountA+"/tokens":
+				call := listCalls.Add(1)
+				if call == 1 {
+					select {
+					case <-secondList:
+						writeTokenCountEnvelope(w, accountTokenSafetyBudget-1)
+					case <-time.After(50 * time.Millisecond):
+						writeTokenCountEnvelope(w, int(totalCount.Load()))
+					}
+					close(firstDone)
+					return
+				}
+				select {
+				case <-firstDone:
+					writeTokenCountEnvelope(w, int(totalCount.Load()))
+				default:
+					close(secondList)
+					writeTokenCountEnvelope(w, accountTokenSafetyBudget-1)
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/accounts/"+accountA+"/tokens":
+				n := createCalls.Add(1)
+				totalCount.Add(1)
+				writeEnvelope(w, http.StatusOK, fmt.Sprintf(
+					`{"success":true,"result":{"id":"tok-%d","value":"val-%d","name":"obao-r-%d"}}`, n, n, n,
+				))
+			default:
+				writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+			}
+		}))
+		defer srv.Close()
+
+		b, storage := newTestBackendWithAPI(t, srv.URL)
+		ctx := context.Background()
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+			"cloudflare_account_id": accountA,
+			"cloudflare_api_token":  "parent",
+		})
+		// One role inherits config.AccountID; the other sets account_id explicitly
+		// to the same account. Both share the same Cloudflare quota pool.
+		mustWrite(t, ctx, b, storage, "role/default-acct", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   policiesA,
+		})
+		mustWrite(t, ctx, b, storage, "role/explicit-acct", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"account_id": accountA,
+			"policies":   policiesA,
+		})
+
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		for _, path := range []string{"creds/default-acct", "creds/explicit-acct"} {
+			go func(p string) {
+				<-start
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.ReadOperation,
+					Path:      p,
+					Storage:   storage,
+				})
+				if err == nil && (resp == nil || resp.Secret == nil || resp.IsError()) {
+					err = fmt.Errorf("unexpected mint response: %v", resp)
+				}
+				results <- err
+			}(path)
+		}
+		close(start)
+
+		var successes, rejected int
+		for range 2 {
+			err := <-results
+			if err == nil {
+				successes++
+				continue
+			}
+			var coded logical.HTTPCodedError
+			if errors.As(err, &coded) && coded.Code() == http.StatusTooManyRequests {
+				rejected++
+				continue
+			}
+			t.Fatalf("unexpected concurrent mint error: %T %v", err, err)
+		}
+		if successes != 1 || rejected != 1 || createCalls.Load() != 1 {
+			t.Fatalf("successes=%d rejected=%d create_calls=%d, want 1/1/1", successes, rejected, createCalls.Load())
+		}
+	})
+}
+
+// TestCredsAcquireMintLock verifies zero-value backend lazy initialization and
+// deterministic cancellation when a context is already done while the scope
+// lock is free.
+func TestCredsAcquireMintLock(t *testing.T) {
+	t.Run("lazy_init_on_zero_backend", func(t *testing.T) {
+		var b cloudflareBackend
+		scope := tokenScope{Type: tokenTypeAccount, AccountID: testAccountID}
+		release, err := b.acquireMintLock(context.Background(), scope)
+		if err != nil {
+			t.Fatalf("acquireMintLock on zero backend: %v", err)
+		}
+		release()
+	})
+
+	t.Run("precancelled_context_never_acquires_or_leaks_slot", func(t *testing.T) {
+		var b cloudflareBackend
+		scope := tokenScope{Type: tokenTypeAccount, AccountID: testAccountID}
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		for range 50 {
+			release, err := b.acquireMintLock(cancelled, scope)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("acquireMintLock(cancelled) err = %v, want %v", err, context.Canceled)
+			}
+			if release != nil {
+				t.Fatal("acquireMintLock(cancelled) returned non-nil release func")
+			}
+		}
+
+		// The slot must still be free for a live caller.
+		release, err := b.acquireMintLock(context.Background(), scope)
+		if err != nil {
+			t.Fatalf("acquireMintLock(live) after cancelled calls: %v", err)
+		}
+		release()
+	})
+}

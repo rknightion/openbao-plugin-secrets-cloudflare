@@ -253,14 +253,66 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 	return resp, nil
 }
 
+// mintLockKey normalizes scope to the Cloudflare token quota pool it shares:
+// all user-context mints share one pool, while account-context mints are
+// isolated per account ID.
+func mintLockKey(scope tokenScope) tokenScope {
+	switch scope.Type {
+	case tokenTypeUser:
+		return tokenScope{Type: tokenTypeUser}
+	case "", tokenTypeAccount:
+		return tokenScope{Type: tokenTypeAccount, AccountID: scope.AccountID}
+	default:
+		return scope
+	}
+}
+
+func (b *cloudflareBackend) mintLockFor(scope tokenScope) chan struct{} {
+	key := mintLockKey(scope)
+	b.mintLocksMu.Lock()
+	defer b.mintLocksMu.Unlock()
+	if b.mintLocks == nil {
+		b.mintLocks = make(map[tokenScope]chan struct{})
+	}
+	sem, ok := b.mintLocks[key]
+	if !ok {
+		sem = make(chan struct{}, 1)
+		b.mintLocks[key] = sem
+	}
+	return sem
+}
+
+// acquireMintLock acquires the one-slot semaphore for scope, honoring context
+// cancellation before and while waiting. Callers must invoke the returned
+// release function when done.
+func (b *cloudflareBackend) acquireMintLock(ctx context.Context, scope tokenScope) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sem := b.mintLockFor(scope)
+	select {
+	case sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return nil, err
+		}
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // createTokenWithinSafetyBudget checks the shared Cloudflare token count and
-// creates at most one token while holding the mint admission lock. The count
-// includes expired tokens because Cloudflare keeps them in the allocation until
-// deletion; successful revocation and tidy therefore release capacity without
-// a separate plugin-side reservation ledger.
+// creates at most one token while holding the per-scope mint admission lock.
+// The count includes expired tokens because Cloudflare keeps them in the
+// allocation until deletion; successful revocation and tidy therefore release
+// capacity without a separate plugin-side reservation ledger.
 func (b *cloudflareBackend) createTokenWithinSafetyBudget(ctx context.Context, client *cloudflareClient, scope tokenScope, req *createTokenRequest) (*tokenResult, error) {
-	b.mintMu.Lock()
-	defer b.mintMu.Unlock()
+	release, err := b.acquireMintLock(ctx, scope)
+	if err != nil {
+		return nil, fmt.Errorf("waiting for cloudflare mint lock: %w", err)
+	}
+	defer release()
 
 	tokens, info, err := client.listTokens(ctx, scope, 1)
 	if err != nil {

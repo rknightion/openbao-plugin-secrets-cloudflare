@@ -90,7 +90,7 @@ The keypair is derived from the API token by the scheme Cloudflare documents for
 
 Cloudflare caps the number of tokens at 500 per account and 50 per user. Expired tokens keep counting until they are deleted.
 
-Before it creates a token, the plugin reads Cloudflare's token count for the context, expired tokens included, and refuses to mint once the count reaches 90% of the cap: 450 for an account, 45 for a user. The check and the create happen under one lock per mount, so concurrent requests cannot pass it together. A refused request fails with HTTP 429 and `cloudflare <account|user> token safety budget is exhausted; revoke tokens or run tidy before minting more`. Revoking leases and [tidying](tidy.md) delete tokens from Cloudflare and free the capacity.
+Before it creates a token, the plugin reads Cloudflare's token count for the context, expired tokens included, and refuses to mint once the count reaches 90% of the cap: 450 for an account, 45 for a user. The check and the create happen under one lock per Cloudflare token scope (each account ID and the user context separately), so concurrent requests to the same scope cannot pass it together while unrelated scopes proceed concurrently. A queued request that is cancelled or times out returns without calling Cloudflare. A refused request fails with HTTP 429 and `cloudflare <account|user> token safety budget is exhausted; revoke tokens or run tidy before minting more`. Revoking leases and [tidying](tidy.md) delete tokens from Cloudflare and free the capacity.
 
 The check counts every token in the context, not only those this mount minted.
 

@@ -39,10 +39,14 @@ type cloudflareBackend struct {
 	// same storage key across a Get+Put, so without this two concurrent writes
 	// could lose an update (e.g. a rotated parent token clobbered back).
 	lock sync.RWMutex
-	// mintMu serializes the shared-token-count check with token creation. Without
-	// it, concurrent creds requests could all observe the same remaining quota
-	// and race past the safety budget before Cloudflare updates total_count.
-	mintMu sync.Mutex
+	// mintLocksMu guards mintLocks. Each scope gets a one-slot channel acting as
+	// a context-cancellable mutex that serializes the shared-token-count check
+	// with token creation for that Cloudflare quota pool (each account ID and
+	// the user context separately), preventing concurrent requests in the same
+	// scope from racing past the safety budget while allowing unrelated scopes
+	// to proceed concurrently.
+	mintLocksMu sync.Mutex
+	mintLocks   map[tokenScope]chan struct{}
 	// apiBaseURL, when non-empty, overrides the Cloudflare API base URL for
 	// every client this backend builds. It is not settable through any
 	// configured path: unit tests assign it directly, and the compiled plugin
@@ -116,6 +120,7 @@ func newBackend(m *pluginMetrics) *cloudflareBackend {
 		now:           nowFn,
 		tidyLastStart: nowFn().UTC(),
 		metrics:       m,
+		mintLocks:     make(map[tokenScope]chan struct{}),
 	}
 	if v := os.Getenv("CLOUDFLARE_API_BASE_URL"); v != "" {
 		b.apiBaseURL = v
