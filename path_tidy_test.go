@@ -1765,7 +1765,8 @@ func TestTidyOAuthModeFailureAccounting(t *testing.T) {
 			t.Fatalf("refresh_token requests after first due tick = %d, want 1", n)
 		}
 		assertMetricDeltas(t, before, afterFirst, map[string]float64{
-			"openbao_cloudflare_tidy_runs_total{outcome=error}": 1,
+			"openbao_cloudflare_oauth_refresh_total{outcome=unavailable}": 1,
+			"openbao_cloudflare_tidy_runs_total{outcome=error}":           1,
 		})
 		if got := storedRefreshToken(t, storage); got != storedBefore {
 			t.Fatalf("stored refresh token = %q, want kept as %q", got, storedBefore)
@@ -1809,7 +1810,8 @@ func TestTidyOAuthModeFailureAccounting(t *testing.T) {
 		}
 		afterNextHour := snapshotPluginMetrics(t, b, storage)
 		assertMetricDeltas(t, afterFirst, afterNextHour, map[string]float64{
-			"openbao_cloudflare_tidy_runs_total{outcome=error}": 1,
+			"openbao_cloudflare_oauth_refresh_total{outcome=unavailable}": 1,
+			"openbao_cloudflare_tidy_runs_total{outcome=error}":           1,
 		})
 	})
 
@@ -1851,7 +1853,8 @@ func TestTidyOAuthModeFailureAccounting(t *testing.T) {
 			t.Fatalf("refresh_token requests = %d, want 1", n)
 		}
 		assertMetricDeltas(t, before, after, map[string]float64{
-			"openbao_cloudflare_tidy_runs_total{outcome=error}": 1,
+			"openbao_cloudflare_oauth_refresh_total{outcome=unavailable}": 1,
+			"openbao_cloudflare_tidy_runs_total{outcome=error}":           1,
 		})
 		status := readTidyStatus(t, b, storage)
 		targets := status["last_pass"].(map[string]any)["targets"].([]map[string]any)
