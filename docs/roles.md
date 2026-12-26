@@ -78,7 +78,7 @@ bao read cloudflare/permission-groups token_type="account" name="dns"
 bao read cloudflare/permission-groups token_type="user"
 ```
 
-The endpoint accepts `token_type` (`account`, the default, or `user`) and an optional `name` substring filter applied locally without regard to case. Each entry in `permission_groups` returns `id`, `name`, `scopes` and `is_selectable`. Copy the `id` values into your role `policies`. See [API paths](reference/api.md#permission-groups).
+The endpoint requires an OpenBao token with read access and a configured credential for the selected context. The `account` context uses the account ID in the config. The endpoint accepts `token_type` (`account`, the default, or `user`) and an optional `name` substring filter applied locally without regard to case. Each entry in `permission_groups` returns `id`, `name`, `scopes` and `is_selectable`, including groups that are not selectable. Copy the `id` values into your role `policies`. See [API paths](reference/api.md#permission-groups).
 
 These `resources` objects cover common scopes:
 

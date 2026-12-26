@@ -21,7 +21,7 @@ bao write cloudflare/config \
     max_ttl="24h"
 ```
 
-| Field | Type | Default | Description |
+| Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `cloudflare_account_id` | string | `""` | 32-character lowercase hex Cloudflare account ID. Required together with `cloudflare_api_token`, or with the `oauth_*` fields in [OAuth mode](oauth-mode.md). |
 | `cloudflare_api_token` | string | `""` | Parent API token for `token_type=account` roles. It needs `Account · API Tokens · Edit`. |
@@ -128,6 +128,8 @@ bao write -f cloudflare/config/rotate-root token_type=account
 `token_type` is `account` (the default) or `user`. `user` rotates `cloudflare_user_api_token`. The response carries `rotated`, `token_id` and `token_type`. It never carries the new value.
 
 Before it rotates, the plugin looks up the token's own ID, then writes a recovery entry to storage. If storage is not writable, the rotation stops before the old value is invalidated.
+
+If the plugin observes caller cancellation before the roll starts, it aborts without invalidating the token. Once the roll starts, it continues independently of caller cancellation, with up to `60s` for the roll and a separate `30s` to store the new value and remove the recovery entry. If the caller loses the response, check the logs and recovery guidance below.
 
 Only a top-level parent token that holds `API Tokens · Write` can roll its own value. Cloudflare does not let a token created through the API hold token-management permissions, so a parent token created that way cannot be rotated this way. See [Security](security.md).
 

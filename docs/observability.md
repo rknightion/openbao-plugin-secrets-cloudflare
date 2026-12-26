@@ -27,7 +27,7 @@ The `bao` command line prints an empty value as `n/a`. The API returns an empty 
 
 ## Metrics
 
-`GET /v1/<mount>/metrics` returns the Prometheus text exposition format with HTTP 200 and the content type `text/plain; version=0.0.4; charset=utf-8`. It holds the Go runtime collectors (`go_*`), the process collectors (`process_*`) and the plugin's own families below. Every label combination listed here is present at zero from the first scrape.
+`GET /v1/<mount>/metrics` returns the Prometheus text exposition format with HTTP 200 and the content type `text/plain; version=0.0.4; charset=utf-8`. It holds the Go runtime collectors (`go_*`), the process collectors (`process_*`) and the plugin's own families below. The listed label combinations are present from the first scrape; counters start at zero and build info is `1`.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -42,7 +42,7 @@ The `bao` command line prints an empty value as `n/a`. The API returns an empty 
 
 `token_type` is `account` or `user`. A mint refused because the token safety budget is full counts as `quota_exhausted`. See [Credentials and leases](credentials.md#token-quota).
 
-`openbao_cloudflare_oauth_refresh_total` counts each refresh attempt sent to the Cloudflare token endpoint: `invalid_grant` when Cloudflare revokes the grant, `client_refused` when Cloudflare refuses the OAuth client, `unavailable` when the token endpoint cannot be reached, answers with a server error or a rotated refresh token cannot be stored, and `success` when the refresh completes. Cached access tokens, missing grants, cancelled callers and the first authorisation code exchange do not increment it. See [OAuth mode](oauth-mode.md).
+`openbao_cloudflare_oauth_refresh_total` counts each refresh attempt sent to the Cloudflare token endpoint: `invalid_grant` when Cloudflare reports an invalid grant, `client_refused` when Cloudflare refuses the OAuth client, `unavailable` when the token endpoint cannot be reached, answers with a server error or a rotated refresh token cannot be stored, and `success` when the refresh completes. Cached access tokens, missing grants, callers cancelled before a refresh starts and the first authorisation code exchange do not increment it. A refresh already started continues and is counted even if its caller cancels. See [OAuth mode](oauth-mode.md).
 
 The metrics hold only these fixed labels. They never carry account IDs, role names, token IDs or error text.
 
@@ -73,7 +73,7 @@ The plugin logs through OpenBao. It does not log token values, OAuth tokens or a
 
 - `openbao_cloudflare_mint_total{outcome="quota_exhausted"}` rising: the token safety budget is full. Revoke unneeded leases or run tidy.
 - `openbao_cloudflare_mint_total{outcome="error"}` and `{outcome="rate_limited"}` rising: Cloudflare is refusing or throttling mints.
-- `openbao_cloudflare_oauth_refresh_total{outcome=~"invalid_grant|client_refused"}` above `0`: OAuth minting for the account context has stopped until you fix the OAuth client configuration or complete consent again.
+- `openbao_cloudflare_oauth_refresh_total{outcome=~"invalid_grant|client_refused"}` rising: OAuth refreshes are failing. Check the client configuration or complete consent again.
 - `openbao_cloudflare_oauth_refresh_total{outcome="unavailable"}` rising: the plugin cannot reach the Cloudflare OAuth token endpoint or persist a rotated refresh token.
 - `openbao_cloudflare_revoke_total{outcome="error"}` or `{outcome="skipped_no_config"}` rising: tokens are outliving their leases. They end at their `expires_on` backstop.
 - `openbao_cloudflare_tidy_runs_total{outcome="error"}` rising: expired tokens may be filling the quota.
