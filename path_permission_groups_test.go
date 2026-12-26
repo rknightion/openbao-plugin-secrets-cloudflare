@@ -164,6 +164,7 @@ func TestPermissionGroups_ContextsAndFiltering(t *testing.T) {
 		}
 	})
 
+	//nolint:misspell // The misspelt parameter is the input under test.
 	t.Run("misspelt_read_filter_rejected_without_cloudflare_calls", func(t *testing.T) {
 		mu.Lock()
 		before := len(requests)
