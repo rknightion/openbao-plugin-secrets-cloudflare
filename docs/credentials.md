@@ -47,11 +47,17 @@ bao write cloudflare/creds/dns-editor ttl=5m
 | --- | --- | --- | --- |
 | `ttl` | duration | role or config `ttl` | Optional lease TTL for this token, between `1s` and the effective maximum TTL. |
 
-Any other parameter on a write is rejected as an unknown field.
+Any other parameter on a read or a write is rejected as an unknown field with HTTP 400 before the plugin calls Cloudflare.
 
 ### Token names
 
-The plugin names a token `obao-<role>-<unix-time>-<8 hex>`. The role is cut to 64 characters, the time is a Unix timestamp, and the suffix is four random bytes in hex. A name is at most 89 characters. The `obao-` prefix marks a token as one this plugin owns, and tidy uses it to decide what it may delete. See [Token tidying](tidy.md).
+By default the plugin names a token `obao-<role>-<unix-time>-<8 hex>`. The role is cut to 64 characters, the time is a Unix timestamp, and the suffix is four random bytes in hex. The `obao-` prefix marks a token as one this plugin owns, and tidy uses it to decide what it may delete. See [Token tidying](tidy.md).
+
+On a mount with `include_caller_in_token_name=true`, the plugin inserts the OpenBao caller's display name after the role. It keeps ASCII letters, digits, dots and underscores, and turns other characters into single hyphen separators. The caller segment uses at most 32 characters and is cut further if needed to keep the full name within 120 characters. If no usable caller name is available, the default format still applies. Enable this only if it is acceptable for caller names to appear in Cloudflare, including in its audit logs. Changing the setting does not rename existing tokens.
+
+### Trace a token to its caller
+
+You can trace a token without including the display name in the token name. With [OpenBao auditing](https://openbao.org/docs/audit/) enabled at mint time, take the `token_id` from Cloudflare or the mint response and find the matching `response.data.token_id` in the OpenBao audit log for `creds/<role>`. If your audit device hashes the field, compute the value to search for with `bao write -field=hash sys/audit-hash/<audit-device> input="<token-id>"`. Use the response entry's `auth` fields and, if needed, match its `request.id` to the request entry to identify the caller.
 
 ## Lease times
 

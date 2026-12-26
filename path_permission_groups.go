@@ -26,7 +26,7 @@ func pathPermissionGroups(b *cloudflareBackend) *framework.Path {
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.ReadOperation: &framework.PathOperation{
-				Callback:                  b.pathPermissionGroupsRead,
+				Callback:                  withFieldValidator(b.pathPermissionGroupsRead),
 				ForwardPerformanceStandby: true,
 			},
 		},

@@ -45,6 +45,7 @@ Every write operation rejects parameters outside the path's schema with HTTP 400
 | `ttl` | duration | `1h` |
 | `max_ttl` | duration | `24h` |
 | `disable_periodic_tidy` | bool | `false` |
+| `include_caller_in_token_name` | bool | `false` |
 | `allowed_permission_groups` | comma-separated list | `[]` |
 | `verify_connection` | bool | `false` |
 

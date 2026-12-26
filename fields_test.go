@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -247,7 +248,9 @@ func TestUnknownFieldsRejected(t *testing.T) {
 func TestRoleAndCredsPathParamNotRejected(t *testing.T) {
 	const testPolicies = `[{"permission_groups":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`
 
+	var apiCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens") {
 			writeTokenCountEnvelope(w, 0)
 			return
@@ -268,8 +271,8 @@ func TestRoleAndCredsPathParamNotRejected(t *testing.T) {
 		"cloudflare_api_token":  "parent-token",
 	})
 
-	// Explicitly pass "name" in Data (matching how framework routing merges URL
-	// captures into req.Data) on create, update, and creds update.
+	// An explicit "name" in the request is valid even when the framework
+	// also derives the role name from the path.
 	resp, err := b.HandleRequest(ctx, &logical.Request{
 		Operation: logical.CreateOperation,
 		Path:      "role/path-role",
@@ -312,16 +315,34 @@ func TestRoleAndCredsPathParamNotRejected(t *testing.T) {
 		t.Fatalf("expected minted token, got %#v", resp)
 	}
 
-	// ReadOperation on creds/<name> remains unwrapped and succeeds even if query-like data is present.
-	resp, err = b.HandleRequest(ctx, &logical.Request{
-		Operation: logical.ReadOperation,
-		Path:      "creds/path-role",
-		Storage:   storage,
-		Data:      map[string]interface{}{"extra_read_param": "ignored"},
+	t.Run("creds_read_with_known_fields", func(t *testing.T) {
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/path-role",
+			Storage:   storage,
+			Data:      map[string]any{"name": "path-role", "ttl": "5m"},
+		})
+		if err != nil || resp == nil || resp.Secret == nil {
+			t.Fatalf("creds read: err=%v, expected a leased response", err)
+		}
+		if resp.Data["token"] != "minted-val" || resp.Data["role"] != "path-role" || resp.Secret.TTL != 5*time.Minute {
+			t.Fatal("creds read did not mint the expected token for path-role with a five-minute lease")
+		}
 	})
-	if err != nil || (resp != nil && resp.IsError()) {
-		t.Fatalf("creds read should not be rejected: err=%v resp=%v", err, resp)
-	}
+
+	t.Run("creds_read_rejects_extra_field", func(t *testing.T) {
+		before := apiCalls.Load()
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/path-role",
+			Storage:   storage,
+			Data:      map[string]any{"name": "path-role", "ttl": "5m", "extra_read_param": "unexpected"},
+		})
+		if got := apiCalls.Load() - before; got != 0 {
+			t.Errorf("expected 0 API calls when unknown field rejected, got %d", got)
+		}
+		assertUnknownFieldError(t, resp, err, "unknown field: extra_read_param")
+	})
 }
 
 func TestWithFieldValidatorNilSafety(t *testing.T) {

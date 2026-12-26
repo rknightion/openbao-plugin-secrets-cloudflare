@@ -10,7 +10,7 @@ import (
 	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
-// withFieldValidator wraps a write operation handler so requests containing
+// withFieldValidator wraps an operation handler so requests containing
 // parameters outside the path's FieldSchema are rejected with HTTP 400 rather
 // than silently ignored with a warning.
 func withFieldValidator(f framework.OperationFunc) framework.OperationFunc {

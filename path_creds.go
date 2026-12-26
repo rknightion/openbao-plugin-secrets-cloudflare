@@ -19,10 +19,11 @@ const (
 	// periodic and manual tidy passes only touch tokens owned by OpenBao.
 	tokenNamePrefix = "obao-"
 
-	// maxTokenRoleNameLen caps the role-name portion of a Cloudflare token name
-	// so the full name ("obao-" + role + "-" + unix + "-" + 8 hex) stays within
-	// 89 characters even for long role names.
-	maxTokenRoleNameLen = 64
+	// Keep the existing role cap. An optional caller segment uses only the
+	// space left after the role, time and random suffix.
+	maxTokenRoleNameLen   = 64
+	maxTokenCallerNameLen = 32
+	maxTokenNameLen       = 120
 
 	// Cloudflare's documented shared token allocations. Admission stops at 90%
 	// so callers of this plugin cannot consume the capacity reserved for
@@ -35,12 +36,37 @@ const (
 
 var errTokenSafetyBudgetExhausted = errors.New("cloudflare token safety budget exhausted")
 
-func formatTokenName(roleName string, now time.Time, suffix []byte) string {
+func formatTokenName(roleName, caller string, now time.Time, suffix []byte) string {
 	role := roleName
 	if runes := []rune(role); len(runes) > maxTokenRoleNameLen {
 		role = string(runes[:maxTokenRoleNameLen])
 	}
-	return fmt.Sprintf("%s%s-%d-%s", tokenNamePrefix, role, now.Unix(), hex.EncodeToString(suffix))
+	prefix := tokenNamePrefix + role
+	tail := fmt.Sprintf("-%d-%s", now.Unix(), hex.EncodeToString(suffix))
+	if limit := min(maxTokenCallerNameLen, maxTokenNameLen-len(prefix)-len(tail)-1); caller != "" && limit > 0 {
+		if segment := tokenCallerSegment(caller, limit); segment != "" {
+			prefix += "-" + segment
+		}
+	}
+	return prefix + tail
+}
+
+func tokenCallerSegment(displayName string, limit int) string {
+	var segment strings.Builder
+	for _, r := range displayName {
+		if segment.Len() == limit {
+			break
+		}
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '_':
+			segment.WriteRune(r)
+		default:
+			if s := segment.String(); s != "" && s[len(s)-1] != '-' {
+				segment.WriteByte('-')
+			}
+		}
+	}
+	return strings.TrimSuffix(segment.String(), "-")
 }
 
 func pathCreds(b *cloudflareBackend) *framework.Path {
@@ -59,7 +85,7 @@ func pathCreds(b *cloudflareBackend) *framework.Path {
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.ReadOperation: &framework.PathOperation{
-				Callback:                  b.pathCredsRead,
+				Callback:                  withFieldValidator(b.pathCredsRead),
 				ForwardPerformanceStandby: true,
 			},
 			logical.UpdateOperation: &framework.PathOperation{
@@ -175,7 +201,7 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 			if isRateLimitedError(err) {
 				outcome = metricOutcomeRateLimited
 			}
-			return nil, fmt.Errorf("error listing cloudflare permission groups: %w", err)
+			return nil, mintUpstreamError(ctx, fmt.Errorf("error listing cloudflare permission groups: %w", err))
 		}
 	}
 	if err := resolvePermissionGroups(policies, groups); err != nil {
@@ -203,9 +229,13 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 		return nil, fmt.Errorf("generating token name suffix: %w", err)
 	}
 
+	caller := ""
+	if config.IncludeCallerInTokenName {
+		caller = req.DisplayName
+	}
 	now := b.currentTime()
 	tokenReq := &createTokenRequest{
-		Name:      formatTokenName(roleName, now, suffix),
+		Name:      formatTokenName(roleName, caller, now, suffix),
 		Policies:  policies,
 		ExpiresOn: now.Add(backstop).Format(time.RFC3339),
 	}
@@ -229,7 +259,7 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 		if isRateLimitedError(err) {
 			outcome = metricOutcomeRateLimited
 		}
-		return nil, fmt.Errorf("error creating cloudflare token: %w", err)
+		return nil, mintUpstreamError(ctx, fmt.Errorf("error creating cloudflare token: %w", err))
 	}
 	if token.ID == "" {
 		return nil, fmt.Errorf("cloudflare returned a token with no ID; refusing to issue an unrevocable credential")
@@ -275,6 +305,22 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 
 	outcome = metricOutcomeSuccess
 	return resp, nil
+}
+
+// mintUpstreamError codes only Cloudflare failures, keeping the safe message
+// and leaving caller cancellation and local failures alone.
+func mintUpstreamError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		return err
+	}
+	var apiErr *cfError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	if apiErr.isRateLimited() {
+		return logical.CodedError(http.StatusTooManyRequests, err.Error())
+	}
+	return logical.CodedError(http.StatusBadGateway, err.Error())
 }
 
 // mintLockKey normalizes scope to the Cloudflare token quota pool it shares:

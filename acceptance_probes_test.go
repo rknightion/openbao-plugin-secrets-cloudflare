@@ -316,7 +316,7 @@ func runExpiryProbe(t *testing.T, scope tokenScope, accountID, parentToken strin
 	now := time.Now().UTC()
 	expiresAt := now.Add(2 * time.Minute)
 	tok, err := client.createToken(ctx, scope, &createTokenRequest{
-		Name:      formatTokenName("probe-expiry", now, suffix),
+		Name:      formatTokenName("probe-expiry", "", now, suffix),
 		Policies:  policies,
 		ExpiresOn: expiresAt.Format(time.RFC3339),
 	})

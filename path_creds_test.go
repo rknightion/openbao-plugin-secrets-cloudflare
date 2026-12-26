@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,7 +122,8 @@ func TestCredsStandbyForwarding(t *testing.T) {
 
 // TestCredsErrorsHideCloudflareDetails verifies that credential callers see
 // only safe Cloudflare failure metadata, not configured destinations, account
-// identifiers, parent tokens, or upstream error messages.
+// identifiers, parent tokens, or upstream error messages. It also checks the
+// status OpenBao serves for those upstream failures.
 func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 	const (
 		parentToken    = "test-parent-token-sensitive-value"
@@ -129,9 +131,11 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 		upstreamText   = "private routing detail"
 		permissionID   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		permissionName = "Synthetic Permission"
+		namedPolicy    = `[{"permission_groups":[{"name":"` + permissionName + `"}],` +
+			`"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`
 	)
 
-	assertSafeError := func(t *testing.T, err error, method string, wantStatusAndCode bool) {
+	assertSafeError := func(t *testing.T, err error, method string) {
 		t.Helper()
 		if err == nil {
 			t.Fatal("expected credential request to return an error")
@@ -145,28 +149,18 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 		if !strings.Contains(got, method) {
 			t.Fatalf("credential error %q does not identify %s operation", got, method)
 		}
-		if wantStatusAndCode && (!strings.Contains(got, "status 400") || !strings.Contains(got, "code 7003")) {
-			t.Fatalf("credential error %q does not retain safe status and code", got)
-		}
 	}
 
 	for _, tc := range []struct {
-		name     string
-		method   string
-		policies string
+		name, method, policies, wantPrefix string
+		upstream, wantStatus               int
 	}{
-		{
-			name:   "permission_group_lookup",
-			method: http.MethodGet,
-			policies: `[{"permission_groups":[{"name":"` + permissionName + `"}],` +
-				`"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`,
-		},
-		{
-			name:   "token_creation",
-			method: http.MethodPost,
-			policies: `[{"permission_groups":[{"id":"` + permissionID + `"}],` +
-				`"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`,
-		},
+		{"permission_group_lookup", http.MethodGet, namedPolicy, "error listing cloudflare permission groups: ", 400, 502},
+		{"token_count", http.MethodGet, testPoliciesAccount, "error creating cloudflare token: checking cloudflare token safety budget: ", 403, 502},
+		{"token_creation_rejected", http.MethodPost, testPoliciesAccount, "error creating cloudflare token: ", 400, 502},
+		{"token_creation_rate_limited", http.MethodPost, testPoliciesAccount, "error creating cloudflare token: ", 429, 429},
+		{"token_creation_forbidden", http.MethodPost, testPoliciesAccount, "error creating cloudflare token: ", 403, 502},
+		{"token_creation_server_error", http.MethodPost, testPoliciesAccount, "error creating cloudflare token: ", 500, 502},
 	} {
 		t.Run(tc.name+"_upstream_error", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +171,8 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 				if r.Method != tc.method {
 					t.Errorf("request method = %s, want %s", r.Method, tc.method)
 				}
-				writeEnvelope(w, http.StatusBadRequest, fmt.Sprintf(
+				w.Header().Set("Retry-After", "60") // Do not wait on the synthetic rate limit.
+				writeEnvelope(w, tc.upstream, fmt.Sprintf(
 					`{"success":false,"errors":[{"code":7003,"message":"%s from https://%s/accounts/%s for token %s"}]}`,
 					upstreamText, privateHost, testAccountID, parentToken,
 				))
@@ -203,7 +198,16 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 			if resp != nil {
 				t.Fatalf("credential failure returned response %#v", resp)
 			}
-			assertSafeError(t, err, tc.method, true)
+			assertSafeError(t, err, tc.method)
+			wantMessage := fmt.Sprintf("%scloudflare API %s failed (status %d, code 7003)", tc.wantPrefix, tc.method, tc.upstream)
+			if err.Error() != wantMessage {
+				t.Errorf("mint error = %q, want %q", err.Error(), wantMessage)
+			}
+			w := httptest.NewRecorder()
+			logical.RespondError(w, http.StatusInternalServerError, err)
+			if w.Code != tc.wantStatus {
+				t.Errorf("mint HTTP status = %d, want %d", w.Code, tc.wantStatus)
+			}
 		})
 	}
 
@@ -228,22 +232,27 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("credential failure returned response %#v", resp)
 		}
-		assertSafeError(t, err, http.MethodGet, false)
+		assertSafeError(t, err, http.MethodGet)
 	})
 }
 
-// TestCredsTokenNameFormatAndTruncation verifies that minted tokens use the
-// obao-<role>-<unix>-<8 hex> format, truncate role names longer than 64
-// characters in the Cloudflare token name only, and preserve the full role name
-// in the response data.
+// TestCredsTokenNameFormatAndTruncation covers default and opt-in names at the
+// Cloudflare API, including tidy's ability to delete an attributed token.
 func TestCredsTokenNameFormatAndTruncation(t *testing.T) {
 	var (
-		mu       sync.Mutex
-		gotNames []string
+		mu      sync.Mutex
+		created = []tokenSummary{}
+		deleted []string
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens") {
-			writeTokenCountEnvelope(w, 0)
+			mu.Lock()
+			respJSON, _ := json.Marshal(map[string]any{
+				"success": true, "result": created,
+				"result_info": resultInfo{TotalCount: len(created), TotalPages: 1},
+			})
+			mu.Unlock()
+			writeEnvelope(w, http.StatusOK, string(respJSON))
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") {
@@ -253,27 +262,37 @@ func TestCredsTokenNameFormatAndTruncation(t *testing.T) {
 				writeEnvelope(w, http.StatusBadRequest, `{"success":false,"errors":[{"code":1,"message":"bad"}]}`)
 				return
 			}
+			expires, err := time.Parse(time.RFC3339, body.ExpiresOn)
+			if err != nil {
+				t.Errorf("decode expiry: %v", err)
+				writeEnvelope(w, http.StatusBadRequest, `{"success":false}`)
+				return
+			}
 			mu.Lock()
-			gotNames = append(gotNames, body.Name)
-			idx := len(gotNames)
+			id := fmt.Sprintf("tok-%d", len(created)+1)
+			created = append(created, tokenSummary{ID: id, Name: body.Name, ExpiresOn: &expires})
 			mu.Unlock()
 			respJSON, _ := json.Marshal(map[string]any{
 				"success": true,
-				"result": map[string]any{
-					"id":    fmt.Sprintf("tok-%d", idx),
-					"value": fmt.Sprintf("val-%d", idx),
-					"name":  body.Name,
-				},
+				"result":  tokenResult{ID: id, Value: "synthetic-value", Name: body.Name},
 			})
 			writeEnvelope(w, http.StatusOK, string(respJSON))
+			return
+		}
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/accounts/"+testAccountID+"/tokens/") {
+			mu.Lock()
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/accounts/"+testAccountID+"/tokens/"))
+			mu.Unlock()
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{}}`)
 			return
 		}
 		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
-	b, storage := newTestBackendWithAPI(t, srv.URL)
+	clk := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	b, storage := newTidyTestBackend(t, srv.URL, clk)
 	ctx := context.Background()
 	policies := `[{"permission_groups":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`
 
@@ -297,9 +316,10 @@ func TestCredsTokenNameFormatAndTruncation(t *testing.T) {
 
 	t.Run("short_role", func(t *testing.T) {
 		resp, err := b.HandleRequest(ctx, &logical.Request{
-			Operation: logical.ReadOperation,
-			Path:      "creds/" + shortRole,
-			Storage:   storage,
+			Operation:   logical.ReadOperation,
+			Path:        "creds/" + shortRole,
+			Storage:     storage,
+			DisplayName: "auth-synthetic-caller",
 		})
 		if err != nil || (resp != nil && resp.IsError()) {
 			t.Fatalf("creds read: err=%v resp=%v", err, resp)
@@ -335,6 +355,64 @@ func TestCredsTokenNameFormatAndTruncation(t *testing.T) {
 		// Full 70-character role name must stay intact in the response.
 		if resp.Data["role"] != longRole {
 			t.Fatalf("response role = %q (len %d), want full %q (len %d)", resp.Data["role"], len(resp.Data["role"].(string)), longRole, len(longRole))
+		}
+	})
+
+	t.Run("caller_attribution", func(t *testing.T) {
+		setOption := func(enabled bool) {
+			t.Helper()
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data:      map[string]any{"include_caller_in_token_name": enabled},
+			})
+			if err != nil || (resp != nil && resp.IsError()) {
+				t.Fatalf("write caller attribution option: err=%v resp=%v", err, resp)
+			}
+			resp, err = b.HandleRequest(ctx, &logical.Request{Operation: logical.ReadOperation, Path: "config", Storage: storage})
+			if err != nil || resp == nil || resp.Data["include_caller_in_token_name"] != enabled {
+				t.Fatalf("read caller attribution option = %v, err=%v, want %t", resp, err, enabled)
+			}
+		}
+		mint := func(role, caller, wantPrefix string) string {
+			t.Helper()
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation:   logical.ReadOperation,
+				Path:        "creds/" + role,
+				Storage:     storage,
+				DisplayName: caller,
+			})
+			if err != nil || resp == nil || resp.Secret == nil {
+				t.Fatalf("mint with caller attribution: err=%v, leased response not returned", err)
+			}
+			name, _ := resp.Data["token_name"].(string)
+			pattern := `^` + regexp.QuoteMeta(wantPrefix) + `\d+-[0-9a-f]{8}$`
+			if len(name) > 120 || !regexp.MustCompile(pattern).MatchString(name) {
+				t.Fatalf("token name %q does not match %s within 120 characters", name, pattern)
+			}
+			id, _ := resp.Data["token_id"].(string)
+			return id
+		}
+
+		setOption(true)
+		id := mint(shortRole, " / Équipe//Runner_01.2 @ ", "obao-dns-editor-quipe-Runner_01.2-")
+		mint(shortRole, " @/界 ", "obao-dns-editor-")
+		mint(longRole, strings.Repeat("c", 100), "obao-"+longRole[:64]+"-"+strings.Repeat("c", 30)+"-")
+		setOption(false)
+		mint(shortRole, "auth-synthetic-caller", "obao-dns-editor-")
+
+		clk.Advance(48 * time.Hour)
+		resp, err := b.HandleRequest(ctx, &logical.Request{Operation: logical.UpdateOperation, Path: "tidy", Storage: storage})
+		if err != nil {
+			t.Fatalf("tidy: %v", err)
+		}
+		assertTidyAcceptedResponse(t, resp)
+		waitForTidyDone(t, b)
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Contains(deleted, id) {
+			t.Fatalf("tidy deleted %v, want it to include attributed token %q", deleted, id)
 		}
 	})
 }
@@ -1390,6 +1468,23 @@ func TestCredsTTLOverride(t *testing.T) {
 					}
 				})
 			}
+		}
+	})
+
+	t.Run("misspelt_read_ttl_rejected_without_cloudflare_calls", func(t *testing.T) {
+		b, storage, apiCalls, _ := setupEnv(t, "4h", "3h", "30m", "2h", false)
+		resp, err := b.HandleRequest(context.Background(), &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+			Data:      map[string]any{"ttll": "5m"},
+		})
+		if got := apiCalls.Load(); got != 0 {
+			t.Errorf("misspelt ttl caused %d Cloudflare API calls, want 0", got)
+		}
+		var coded logical.HTTPCodedError
+		if resp != nil || !errors.As(err, &coded) || coded.Code() != http.StatusBadRequest || err.Error() != "unknown field: ttll" {
+			t.Fatalf("read with ttll: err=%v response present=%t, want HTTP 400 unknown field: ttll", err, resp != nil)
 		}
 	})
 
