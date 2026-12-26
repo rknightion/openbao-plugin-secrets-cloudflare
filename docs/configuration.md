@@ -44,7 +44,7 @@ Other rules:
 
 - `cloudflare_account_id` must be 32 lowercase hex characters, or the write fails with `account_id must be a 32-character hex Cloudflare account ID`.
 - `ttl` greater than `max_ttl` fails with `ttl cannot exceed max_ttl`.
-- `ttl` and `max_ttl` take their defaults only when the config is first created. A later write changes only the fields you send.
+- `ttl` and `max_ttl` take their defaults when the config is first created, or when set to `0` (`1h` and `24h`). A later write changes only the fields you send.
 
 ### Restrict mintable permission groups
 

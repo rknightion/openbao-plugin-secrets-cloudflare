@@ -268,6 +268,13 @@ func (b *cloudflareBackend) pathConfigRead(ctx context.Context, req *logical.Req
 	}, nil
 }
 
+func normalizeConfigDuration(seconds int, fallback time.Duration) time.Duration {
+	if seconds == 0 {
+		return fallback
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func mergeAndValidateConfig(existing *cloudflareConfig, createOperation bool, d *framework.FieldData) (*cloudflareConfig, *logical.Response, error) {
 	var config *cloudflareConfig
 	if existing == nil {
@@ -308,12 +315,12 @@ func mergeAndValidateConfig(existing *cloudflareConfig, createOperation bool, d 
 	}
 
 	if v, ok := d.GetOk("ttl"); ok {
-		config.TTL = time.Duration(v.(int)) * time.Second
+		config.TTL = normalizeConfigDuration(v.(int), defaultTTL)
 	} else if createOperation {
 		config.TTL = defaultTTL
 	}
 	if v, ok := d.GetOk("max_ttl"); ok {
-		config.MaxTTL = time.Duration(v.(int)) * time.Second
+		config.MaxTTL = normalizeConfigDuration(v.(int), defaultMax)
 	} else if createOperation {
 		config.MaxTTL = defaultMax
 	}
@@ -330,7 +337,7 @@ func mergeAndValidateConfig(existing *cloudflareConfig, createOperation bool, d 
 		}
 		config.AllowedPermissionGroups = normalized
 	}
-	if config.MaxTTL > 0 && config.TTL > config.MaxTTL {
+	if config.TTL > config.MaxTTL {
 		return nil, logical.ErrorResponse("ttl cannot exceed max_ttl"), nil
 	}
 
