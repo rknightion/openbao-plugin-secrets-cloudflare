@@ -175,7 +175,7 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 			if isRateLimitedError(err) {
 				outcome = metricOutcomeRateLimited
 			}
-			return nil, fmt.Errorf("error listing cloudflare permission groups: %w", err)
+			return nil, mintUpstreamError(ctx, fmt.Errorf("error listing cloudflare permission groups: %w", err))
 		}
 	}
 	if err := resolvePermissionGroups(policies, groups); err != nil {
@@ -229,7 +229,7 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 		if isRateLimitedError(err) {
 			outcome = metricOutcomeRateLimited
 		}
-		return nil, fmt.Errorf("error creating cloudflare token: %w", err)
+		return nil, mintUpstreamError(ctx, fmt.Errorf("error creating cloudflare token: %w", err))
 	}
 	if token.ID == "" {
 		return nil, fmt.Errorf("cloudflare returned a token with no ID; refusing to issue an unrevocable credential")
@@ -275,6 +275,22 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 
 	outcome = metricOutcomeSuccess
 	return resp, nil
+}
+
+// mintUpstreamError codes only Cloudflare failures, keeping the safe message
+// and leaving caller cancellation and local failures alone.
+func mintUpstreamError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		return err
+	}
+	var apiErr *cfError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	if apiErr.isRateLimited() {
+		return logical.CodedError(http.StatusTooManyRequests, err.Error())
+	}
+	return logical.CodedError(http.StatusBadGateway, err.Error())
 }
 
 // mintLockKey normalizes scope to the Cloudflare token quota pool it shares:

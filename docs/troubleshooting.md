@@ -35,6 +35,8 @@ This page lists the errors the plugin returns, what they mean and how to fix the
 | `error creating cloudflare token: cloudflare API POST failed (status <n>, code <m>)` | Cloudflare refused the request. Look up the code in Cloudflare's documentation. |
 | `error listing cloudflare permission groups: ...` | A mint using group names or a `permission-groups` read could not retrieve the group list. Check the selected context's parent credential and Cloudflare response. Use group IDs in the role to avoid the lookup during minting. |
 
+If a Cloudflare API call fails during minting, `creds/<role>` returns HTTP 429 for an upstream rate limit or HTTP 502 for another upstream failure. The error still shows Cloudflare's status and numeric code when available.
+
 Cloudflare's rate limit answers with status 429. The plugin retries a rate-limited request up to three more times, unless Cloudflare asks it to wait more than 10 seconds. It also retries reads and deletes after server errors and network failures. It does not retry a token creation after a server error or network failure, so a lost response cannot create a second token. Mints that fail for a rate limit count under `rate_limited` in `openbao_cloudflare_mint_total`.
 
 ## Rotation
