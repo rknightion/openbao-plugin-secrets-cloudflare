@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.6](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.5...v0.1.6) (2026-12-24)
+
+
+### Features
+
+* **api:** add permission-groups discovery endpoint and strict policy validation ([#145](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/145)) ([322a2b3](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/322a2b377109258b99ef5db5e9955cfabb45016e))
+* **config:** add opt-in verify_connection preflight check ([#151](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/151)) ([4fe216d](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/4fe216da8aba8cc14df6fcf5c95076b22523488f))
+* **creds:** support per-request ttl override on read and update ([#152](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/152)) ([20a219d](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/20a219d39ba60b70ecd6262e2be3fbfa1c01342c))
+* **metrics:** add quota_exhausted mint outcome and OAuth refresh counter ([#150](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/150)) ([e950638](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/e950638c1716ad239a4c33e8440168a9deb316ec))
+* **security:** add allowed_permission_groups mount allow-list ([#153](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/153)) ([2b45a1f](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/2b45a1fbc1ba7530d81ffac57d5904668325e9ca))
+
+
+### Bug Fixes
+
+* **config:** detach root rotation roll/persist contexts and fix recovery advice ([#143](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/143)) ([0ded72f](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/0ded72fff24f102adb049ff47e28bcaa39b5c817))
+* **creds:** replace global mint lock with per-scope channel locks ([#144](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/144)) ([1b28c07](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/1b28c07f19bb756255dd730e84fbc1d07f26396f))
+* **deps:** update module github.com/prometheus/common to v0.75.0 ([#133](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/133)) ([95d0aab](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/95d0aab7f2d12b1d471f255284ac2b185fc2dcbd))
+* **docs:** update stale Vault help text and use ReadRawWithContext ([#154](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/154)) ([440c43a](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/440c43ac97f0012c693108e1158c74a141101fc5))
+* **tidy:** record failed account target and error metric when OAuth grant is unavailable ([#146](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/146)) ([f7a1c0b](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/f7a1c0bcee347d101a19359575bf9c2c2b53b79f))
+
 ## [0.1.5](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.4...v0.1.5) (2026-12-21)
 
 

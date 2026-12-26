@@ -29,6 +29,7 @@ bao write cloudflare/config \
 | `ttl` | duration | `1h` | Default lease TTL for minted tokens. It must not exceed `max_ttl`. |
 | `max_ttl` | duration | `24h` | Maximum lease TTL for minted tokens. It also sets the Cloudflare `expires_on` backstop (`max_ttl` plus 5 minutes). |
 | `disable_periodic_tidy` | bool | `false` | Turns off the hourly background tidy pass. Writes to `tidy` still run. See [Token tidying](tidy.md). |
+| `allowed_permission_groups` | comma-separated list | `[]` | Optional allow list of Cloudflare permission group IDs that roles on this mount may mint. Enforced at mint time after permission group names resolve to IDs. Empty or unset means no limit. |
 | `verify_connection` | bool | `false` | When `true`, sends one page-1 token listing request to Cloudflare for each static parent token in the merged configuration before saving. Never stored and never returned on read. |
 
 Durations accept a number of seconds or a string such as `30m`. The `oauth_*` fields are described in [OAuth mode](oauth-mode.md).
@@ -43,6 +44,20 @@ Other rules:
 - `cloudflare_account_id` must be 32 lowercase hex characters, or the write fails with `account_id must be a 32-character hex Cloudflare account ID`.
 - `ttl` greater than `max_ttl` fails with `ttl cannot exceed max_ttl`.
 - `ttl` and `max_ttl` take their defaults only when the config is first created. A later write changes only the fields you send.
+
+### Restrict mintable permission groups
+
+Set `allowed_permission_groups` to a list of Cloudflare permission group IDs to cap what roles on this mount can mint:
+
+```sh
+bao write cloudflare/config \
+    allowed_permission_groups="<permission-group-id-1>,<permission-group-id-2>"
+```
+
+- Entries must be Cloudflare permission group IDs (not names). Blank or whitespace-only entries are rejected on write, and duplicates are removed while preserving order.
+- Enforcement runs at mint time (`creds/<name>`) after permission group names resolve to IDs and before any Cloudflare token creation call, so both existing roles and name-based roles are covered. Tightening the list takes effect on the next mint; a refused mint names the disallowed group ID.
+- A partial config write preserves `allowed_permission_groups`. To remove the limit, clear it explicitly with an empty list (`allowed_permission_groups=[]` over JSON or `allowed_permission_groups=""` from the CLI).
+- This setting limits permissions only, not which zones, accounts or other resources a role targets. For it to act as a permission boundary, keep `config` under a different OpenBao ACL policy from `role/*` so role authors cannot widen the list. See [Security](security.md#1-role-writers-hold-near-account-root-authority).
 
 ### Verify credentials on write
 
@@ -80,6 +95,7 @@ bao read cloudflare/config
   "ttl": 3600,
   "max_ttl": 86400,
   "disable_periodic_tidy": false,
+  "allowed_permission_groups": [],
   "oauth_client_id": "",
   "oauth_client_secret": "",
   "oauth_redirect_uri": "",

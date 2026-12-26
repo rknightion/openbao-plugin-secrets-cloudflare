@@ -32,7 +32,7 @@ Read this before deploying `openbao-plugin-secrets-cloudflare` against a product
 | --- | --- | --- |
 | (a) Credential consumers | `creds/<role>` (read / update) | Mint leased tokens from pre-defined roles |
 | (b) Role authors | `role/*` (create / update / read / list / delete), `permission-groups` (read) | Define `policies`, `account_id`, `request_ip_*`, `r2_s3_credentials`, TTLs, and discover Cloudflare permission group IDs |
-| (c) Mount administrators | `config`, `config/rotate-root`, `config/oauth/start`, `tidy`, `tidy/status` | Manage parent credentials, rotate root token, start an OAuth authorization, trigger/inspect tidy |
+| (c) Mount administrators | `config`, `config/rotate-root`, `config/oauth/start`, `tidy`, `tidy/status` | Manage parent credentials and `allowed_permission_groups`, rotate root token, start an OAuth authorization, trigger/inspect tidy |
 | (d) Unauthenticated listener reachers | `info`, `metrics`, `config/oauth/callback` | Read build metadata and Prometheus counters without an OpenBao token; reach the OAuth callback, which acts only on the `state` of an authorization a mount administrator started |
 | (e) Catalog administrators | `sys/plugins/catalog` / server environment | Control the plugin binary, `CLOUDFLARE_API_BASE_URL` and `CLOUDFLARE_OAUTH_BASE_URL` |
 
@@ -65,10 +65,13 @@ Cloudflare does **not** cap a child token's permissions to the permissions held 
 **Mitigations:**
 
 - **Restrict the parent token's scope at creation time**: create the parent token in the Cloudflare dashboard (or via global API key, per Probe 2) scoped strictly to the target account(s) and holding only `Account API Tokens Write` (or `User API Tokens Write`). Do not share a single parent token across unrelated security boundaries; use separate OpenBao mounts per tenant or account.
-- **Separate OpenBao ACL policies** for mount administrators, role authors, and credential consumers. Grant `role/*` write access only to identities trusted with near-account-root authority.
+- **Set `allowed_permission_groups` per mount**: because parent token scope does not cap child permissions, separate mounts are not a permission boundary on their own. Setting `allowed_permission_groups` on `config` to a list of Cloudflare permission group IDs makes the mount a permission boundary: every mint checks every resolved permission group ID against the list before calling Cloudflare to create a token, covering both existing roles and name-based roles. It limits permissions only, not which zones, accounts or resources a role targets (and does not restrict `account_id` on roles). Keep `config` in a different OpenBao ACL policy from `role/*`, granted to separate identities, so a role author cannot widen `allowed_permission_groups`. See [Configuration](configuration.md#restrict-mintable-permission-groups).
+- **Separate OpenBao ACL policies** for mount administrators, role authors, and credential consumers. Grant `role/*` write access only to identities trusted with near-account-root authority (or within the mount's `allowed_permission_groups` and OAuth scopes).
 - **Use OAuth mode for the account context** (`oauth_*` fields on `config`, then `config/oauth/start`). There is then no parent token: tokens are created with the access token of an OAuth grant, and Cloudflare [documents](https://developers.cloudflare.com/changelog/post/2026-10-01-account-api-token-provisioning/) that their permissions are limited to the scopes granted at consent. A role author's reach becomes those scopes instead of everything Probes 4 and 5 allow. Probes 10 and 11 observed this limit for one permission group inside the granted scopes and one outside them; beyond that it rests on Cloudflare's documentation. Scopes name permissions, not resources, so a role can still target any resource of the account that a granted scope applies to.
 
-Example OpenBao ACL policy for **mount administrators**:
+Keep `config` and `role/*` in separate OpenBao ACL policies assigned to different identities so role authors cannot modify `allowed_permission_groups` or parent credentials.
+
+Example OpenBao ACL policy for **mount administrators** (`config` without `role/*`):
 
 ```hcl
 path "cloudflare/config" {
@@ -84,10 +87,6 @@ path "cloudflare/config/oauth/start" {
   capabilities = ["update"]
 }
 
-path "cloudflare/role/*" {
-  capabilities = ["create", "read", "update", "delete", "list"]
-}
-
 path "cloudflare/permission-groups" {
   capabilities = ["read"]
 }
@@ -101,7 +100,7 @@ path "cloudflare/tidy/status" {
 }
 ```
 
-Example OpenBao ACL policy for **role authors** (near-account-root; restrict tightly):
+Example OpenBao ACL policy for **role authors** (`role/*` without `config`; restrict tightly):
 
 ```hcl
 path "cloudflare/role/*" {

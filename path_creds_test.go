@@ -1420,3 +1420,316 @@ func TestCredsTTLOverride(t *testing.T) {
 		}
 	})
 }
+
+func TestCredsAllowedPermissionGroups(t *testing.T) {
+	const (
+		dnsReadID      = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		dnsWriteID     = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		workersWriteID = "cccccccccccccccccccccccccccccccc"
+		userReadID     = "dddddddddddddddddddddddddddddddd"
+	)
+
+	type counters struct {
+		pgCalls     atomic.Int32
+		listCalls   atomic.Int32
+		createCalls atomic.Int32
+	}
+
+	setup := func(t *testing.T) (*cloudflareBackend, logical.Storage, *counters) {
+		t.Helper()
+		c := &counters{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens/permission_groups"):
+				c.pgCalls.Add(1)
+				if strings.HasPrefix(r.URL.Path, "/user/") {
+					writeEnvelope(w, http.StatusOK, `{"success":true,"result":[`+
+						`{"id":"`+userReadID+`","name":"User Details Read","scopes":["com.cloudflare.api.user"],"is_selectable":true},`+
+						`{"id":"`+dnsWriteID+`","name":"DNS Write","scopes":["com.cloudflare.api.account.zone"],"is_selectable":true}`+
+						`]}`)
+					return
+				}
+				writeEnvelope(w, http.StatusOK, `{"success":true,"result":[`+
+					`{"id":"`+dnsReadID+`","name":"DNS Read","scopes":["com.cloudflare.api.account.zone"],"is_selectable":true},`+
+					`{"id":"`+dnsWriteID+`","name":"DNS Write","scopes":["com.cloudflare.api.account.zone"],"is_selectable":true},`+
+					`{"id":"`+workersWriteID+`","name":"Workers Scripts Write","scopes":["com.cloudflare.api.account"],"is_selectable":true}`+
+					`]}`)
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens"):
+				c.listCalls.Add(1)
+				writeTokenCountEnvelope(w, 0)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens"):
+				n := c.createCalls.Add(1)
+				writeEnvelope(w, http.StatusOK, fmt.Sprintf(
+					`{"success":true,"result":{"id":"tok-%d","value":"val-%d","name":"obao-r-%d"}}`, n, n, n,
+				))
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"no"}]}`)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		b, storage := newTestBackendWithAPI(t, srv.URL)
+		ctx := context.Background()
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+			"cloudflare_account_id":     testAccountID,
+			"cloudflare_api_token":      "account-parent",
+			"cloudflare_user_api_token": "user-parent",
+		})
+		return b, storage, c
+	}
+
+	acctPolicy := func(pgJSON string) string {
+		return `[{"permission_groups":` + pgJSON + `,"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`
+	}
+
+	t.Run("empty_list_allows_id_and_name_roles", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage, c := setup(t)
+
+		mustWrite(t, ctx, b, storage, "role/by-id", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"id":"` + dnsWriteID + `"}]`),
+		})
+		mustWrite(t, ctx, b, storage, "role/by-name", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"name":"Workers Scripts Write"}]`),
+		})
+
+		for _, role := range []string{"by-id", "by-name"} {
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/" + role,
+				Storage:   storage,
+			})
+			if err != nil || resp == nil || resp.IsError() || resp.Secret == nil {
+				t.Fatalf("mint %s with empty allow list: err=%v resp=%v", role, err, resp)
+			}
+		}
+		if got := c.createCalls.Load(); got != 2 {
+			t.Fatalf("createCalls = %d, want 2", got)
+		}
+	})
+
+	t.Run("listed_ids_mint_and_unlisted_refused_with_no_create_call", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage, c := setup(t)
+
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"allowed_permission_groups": []string{dnsReadID, userReadID},
+			},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("config update: err=%v resp=%v", err, resp)
+		}
+
+		// Role writes themselves are not blocked by allowed_permission_groups.
+		mustWrite(t, ctx, b, storage, "role/allowed-id", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"id":"` + dnsReadID + `"}]`),
+		})
+		mustWrite(t, ctx, b, storage, "role/allowed-name", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"name":"DNS Read"}]`),
+		})
+		mustWrite(t, ctx, b, storage, "role/allowed-user", map[string]interface{}{
+			"token_type": tokenTypeUser,
+			"policies":   `[{"permission_groups":[{"id":"` + userReadID + `"}],"resources":{"com.cloudflare.api.user.*":"*"}}]`,
+		})
+		mustWrite(t, ctx, b, storage, "role/denied-id", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"id":"` + dnsWriteID + `"}]`),
+		})
+		mustWrite(t, ctx, b, storage, "role/denied-name", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"name":"DNS Write"}]`),
+		})
+		mustWrite(t, ctx, b, storage, "role/denied-user", map[string]interface{}{
+			"token_type": tokenTypeUser,
+			"policies":   `[{"permission_groups":[{"name":"DNS Write"}],"resources":{"com.cloudflare.api.user.*":"*"}}]`,
+		})
+		mustWrite(t, ctx, b, storage, "role/mixed-policies", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies": `[` +
+				`{"permission_groups":[{"id":"` + dnsReadID + `"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}},` +
+				`{"permission_groups":[{"name":"Workers Scripts Write"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}` +
+				`]`,
+		})
+		mustWrite(t, ctx, b, storage, "role/multiple-denied", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"id":"` + dnsWriteID + `"},{"id":"` + workersWriteID + `"}]`),
+		})
+		mustWrite(t, ctx, b, storage, "role/deny-effect-unlisted", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   `[{"effect":"deny","permission_groups":[{"id":"` + dnsWriteID + `"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`,
+		})
+
+		// Allowed roles mint through both Read and Update operations.
+		for _, tc := range []struct {
+			role string
+			op   logical.Operation
+		}{
+			{role: "allowed-id", op: logical.ReadOperation},
+			{role: "allowed-id", op: logical.UpdateOperation},
+			{role: "allowed-name", op: logical.ReadOperation},
+			{role: "allowed-user", op: logical.ReadOperation},
+		} {
+			before := c.createCalls.Load()
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: tc.op,
+				Path:      "creds/" + tc.role,
+				Storage:   storage,
+			})
+			if err != nil || resp == nil || resp.IsError() || resp.Secret == nil {
+				t.Fatalf("allowed %s (%s): err=%v resp=%v", tc.role, tc.op, err, resp)
+			}
+			if got := c.createCalls.Load() - before; got != 1 {
+				t.Fatalf("allowed %s (%s): createCalls delta = %d, want 1", tc.role, tc.op, got)
+			}
+		}
+
+		// Unlisted roles are refused before token listing or creation, naming the group ID(s).
+		for _, tc := range []struct {
+			role        string
+			op          logical.Operation
+			wantIDs     []string
+			forbidIDs   []string
+			wantPGCalls int32
+		}{
+			{role: "denied-id", op: logical.ReadOperation, wantIDs: []string{dnsWriteID}, wantPGCalls: 0},
+			{role: "denied-id", op: logical.UpdateOperation, wantIDs: []string{dnsWriteID}, wantPGCalls: 0},
+			{role: "denied-name", op: logical.ReadOperation, wantIDs: []string{dnsWriteID}, wantPGCalls: 1},
+			{role: "denied-user", op: logical.ReadOperation, wantIDs: []string{dnsWriteID}, wantPGCalls: 1},
+			{role: "mixed-policies", op: logical.ReadOperation, wantIDs: []string{workersWriteID}, forbidIDs: []string{dnsReadID}, wantPGCalls: 1},
+			{role: "multiple-denied", op: logical.ReadOperation, wantIDs: []string{dnsWriteID, workersWriteID}, wantPGCalls: 0},
+			{role: "deny-effect-unlisted", op: logical.ReadOperation, wantIDs: []string{dnsWriteID}, wantPGCalls: 0},
+		} {
+			t.Run(tc.role+"_"+string(tc.op), func(t *testing.T) {
+				beforePG := c.pgCalls.Load()
+				beforeList := c.listCalls.Load()
+				beforeCreate := c.createCalls.Load()
+
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: tc.op,
+					Path:      "creds/" + tc.role,
+					Storage:   storage,
+				})
+				if err != nil {
+					t.Fatalf("unexpected hard error: %v", err)
+				}
+				if resp == nil || !resp.IsError() {
+					t.Fatalf("expected error response for %s, got %#v", tc.role, resp)
+				}
+				msg := resp.Error().Error()
+				for _, id := range tc.wantIDs {
+					if !strings.Contains(msg, id) {
+						t.Fatalf("refusal %q does not name disallowed group ID %q", msg, id)
+					}
+				}
+				for _, id := range tc.forbidIDs {
+					if strings.Contains(msg, id) {
+						t.Fatalf("refusal %q unexpectedly named allowed group ID %q", msg, id)
+					}
+				}
+				if got := c.pgCalls.Load() - beforePG; got != tc.wantPGCalls {
+					t.Fatalf("permission_groups calls = %d, want %d", got, tc.wantPGCalls)
+				}
+				if got := c.listCalls.Load() - beforeList; got != 0 {
+					t.Fatalf("listTokens calls = %d, want 0", got)
+				}
+				if got := c.createCalls.Load() - beforeCreate; got != 0 {
+					t.Fatalf("createToken calls = %d, want 0", got)
+				}
+			})
+		}
+	})
+
+	t.Run("tightening_affects_next_mint_of_existing_roles_and_clearing_reallows", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage, c := setup(t)
+
+		mustWrite(t, ctx, b, storage, "role/existing-id", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"id":"` + dnsWriteID + `"}]`),
+		})
+		mustWrite(t, ctx, b, storage, "role/existing-name", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"name":"DNS Write"}]`),
+		})
+
+		// Both mint initially with no allow list.
+		for _, role := range []string{"existing-id", "existing-name"} {
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/" + role,
+				Storage:   storage,
+			})
+			if err != nil || resp == nil || resp.IsError() || resp.Secret == nil {
+				t.Fatalf("initial mint %s: err=%v resp=%v", role, err, resp)
+			}
+		}
+		if got := c.createCalls.Load(); got != 2 {
+			t.Fatalf("initial createCalls = %d, want 2", got)
+		}
+
+		// Tighten allowed_permission_groups to exclude dnsWriteID without touching the roles.
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"allowed_permission_groups": []string{dnsReadID},
+			},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("tighten config: err=%v resp=%v", err, resp)
+		}
+
+		for _, role := range []string{"existing-id", "existing-name"} {
+			beforeCreate := c.createCalls.Load()
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "creds/" + role,
+				Storage:   storage,
+			})
+			if err != nil {
+				t.Fatalf("mint %s after tighten hard error: %v", role, err)
+			}
+			if resp == nil || !resp.IsError() || !strings.Contains(resp.Error().Error(), dnsWriteID) {
+				t.Fatalf("mint %s after tighten: got %#v, want refusal naming %s", role, resp, dnsWriteID)
+			}
+			if got := c.createCalls.Load() - beforeCreate; got != 0 {
+				t.Fatalf("mint %s after tighten made %d create calls, want 0", role, got)
+			}
+		}
+
+		// Clearing allowed_permission_groups restores unrestricted minting.
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"allowed_permission_groups": []string{},
+			},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("clear allow list: err=%v resp=%v", err, resp)
+		}
+
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/existing-id",
+			Storage:   storage,
+		})
+		if err != nil || resp == nil || resp.IsError() || resp.Secret == nil {
+			t.Fatalf("mint after clearing allow list: err=%v resp=%v", err, resp)
+		}
+		if got := c.createCalls.Load(); got != 3 {
+			t.Fatalf("final createCalls = %d, want 3", got)
+		}
+	})
+}
