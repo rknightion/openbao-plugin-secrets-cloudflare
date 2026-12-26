@@ -19,10 +19,11 @@ const (
 	// periodic and manual tidy passes only touch tokens owned by OpenBao.
 	tokenNamePrefix = "obao-"
 
-	// maxTokenRoleNameLen caps the role-name portion of a Cloudflare token name
-	// so the full name ("obao-" + role + "-" + unix + "-" + 8 hex) stays within
-	// 89 characters even for long role names.
-	maxTokenRoleNameLen = 64
+	// Keep the existing role cap. An optional caller segment uses only the
+	// space left after the role, time and random suffix.
+	maxTokenRoleNameLen   = 64
+	maxTokenCallerNameLen = 32
+	maxTokenNameLen       = 120
 
 	// Cloudflare's documented shared token allocations. Admission stops at 90%
 	// so callers of this plugin cannot consume the capacity reserved for
@@ -35,12 +36,37 @@ const (
 
 var errTokenSafetyBudgetExhausted = errors.New("cloudflare token safety budget exhausted")
 
-func formatTokenName(roleName string, now time.Time, suffix []byte) string {
+func formatTokenName(roleName, caller string, now time.Time, suffix []byte) string {
 	role := roleName
 	if runes := []rune(role); len(runes) > maxTokenRoleNameLen {
 		role = string(runes[:maxTokenRoleNameLen])
 	}
-	return fmt.Sprintf("%s%s-%d-%s", tokenNamePrefix, role, now.Unix(), hex.EncodeToString(suffix))
+	prefix := tokenNamePrefix + role
+	tail := fmt.Sprintf("-%d-%s", now.Unix(), hex.EncodeToString(suffix))
+	if limit := min(maxTokenCallerNameLen, maxTokenNameLen-len(prefix)-len(tail)-1); caller != "" && limit > 0 {
+		if segment := tokenCallerSegment(caller, limit); segment != "" {
+			prefix += "-" + segment
+		}
+	}
+	return prefix + tail
+}
+
+func tokenCallerSegment(displayName string, limit int) string {
+	var segment strings.Builder
+	for _, r := range displayName {
+		if segment.Len() == limit {
+			break
+		}
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '_':
+			segment.WriteRune(r)
+		default:
+			if s := segment.String(); s != "" && s[len(s)-1] != '-' {
+				segment.WriteByte('-')
+			}
+		}
+	}
+	return strings.TrimSuffix(segment.String(), "-")
 }
 
 func pathCreds(b *cloudflareBackend) *framework.Path {
@@ -203,9 +229,13 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 		return nil, fmt.Errorf("generating token name suffix: %w", err)
 	}
 
+	caller := ""
+	if config.IncludeCallerInTokenName {
+		caller = req.DisplayName
+	}
 	now := b.currentTime()
 	tokenReq := &createTokenRequest{
-		Name:      formatTokenName(roleName, now, suffix),
+		Name:      formatTokenName(roleName, caller, now, suffix),
 		Policies:  policies,
 		ExpiresOn: now.Add(backstop).Format(time.RFC3339),
 	}

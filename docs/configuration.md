@@ -29,6 +29,7 @@ bao write cloudflare/config \
 | `ttl` | duration | `1h` | Default lease TTL for minted tokens. It must not exceed `max_ttl`. |
 | `max_ttl` | duration | `24h` | Maximum lease TTL for minted tokens. It also sets the Cloudflare `expires_on` backstop (`max_ttl` plus 5 minutes). |
 | `disable_periodic_tidy` | bool | `false` | Turns off the hourly background tidy pass. Writes to `tidy` still run. See [Token tidying](tidy.md). |
+| `include_caller_in_token_name` | bool | `false` | Includes the sanitised OpenBao caller display name in newly minted Cloudflare token names. See [Token names](credentials.md#token-names) before enabling it. |
 | `allowed_permission_groups` | comma-separated list | `[]` | Optional allow list of Cloudflare permission group IDs that roles on this mount may mint. Enforced at mint time after permission group names resolve to IDs. Empty or unset means no limit. |
 | `verify_connection` | bool | `false` | When `true`, sends one page-1 token listing request to Cloudflare for each static parent token in the merged configuration before saving. Never stored and never returned on read. |
 
@@ -95,6 +96,7 @@ bao read cloudflare/config
   "ttl": 3600,
   "max_ttl": 86400,
   "disable_periodic_tidy": false,
+  "include_caller_in_token_name": false,
   "allowed_permission_groups": [],
   "oauth_client_id": "",
   "oauth_client_secret": "",

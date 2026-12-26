@@ -43,6 +43,8 @@ type cloudflareConfig struct {
 	MaxTTL              time.Duration `json:"max_ttl"`
 	DisablePeriodicTidy bool          `json:"disable_periodic_tidy"`
 
+	IncludeCallerInTokenName bool `json:"include_caller_in_token_name,omitempty"`
+
 	// AllowedPermissionGroups, when non-empty, restricts minted tokens on this
 	// mount to permission group IDs present in this list. Empty means no limit.
 	AllowedPermissionGroups []string `json:"allowed_permission_groups,omitempty"`
@@ -187,6 +189,10 @@ func pathConfig(b *cloudflareBackend) *framework.Path {
 				Type:        framework.TypeBool,
 				Description: "Disable the periodic hourly tidy pass that deletes expired obao- tokens. Manual writes to tidy still run. Defaults to false.",
 			},
+			"include_caller_in_token_name": {
+				Type:        framework.TypeBool,
+				Description: "Include a sanitised OpenBao caller display name in Cloudflare token names. Defaults to false.",
+			},
 			"allowed_permission_groups": {
 				Type:        framework.TypeCommaStringSlice,
 				Description: "Optional allow list of Cloudflare permission group IDs that roles on this mount may mint. Enforced at mint time after permission group names resolve to IDs. Empty or unset means no limit. Limits permissions only, not which zones or resources a role targets.",
@@ -243,17 +249,18 @@ func (b *cloudflareBackend) pathConfigRead(ctx context.Context, req *logical.Req
 
 	return &logical.Response{
 		Data: map[string]interface{}{
-			"cloudflare_account_id":     config.AccountID,
-			"cloudflare_api_token":      maskToken(config.APIToken),
-			"cloudflare_user_api_token": maskToken(config.UserAPIToken),
-			"ttl":                       int64(config.TTL.Seconds()),
-			"max_ttl":                   int64(config.MaxTTL.Seconds()),
-			"disable_periodic_tidy":     config.DisablePeriodicTidy,
-			"allowed_permission_groups": allowedPermissionGroups,
-			"oauth_client_id":           config.OAuthClientID,
-			"oauth_client_secret":       maskToken(config.OAuthClientSecret),
-			"oauth_redirect_uri":        config.OAuthRedirectURI,
-			"oauth_scopes":              scopes,
+			"cloudflare_account_id":        config.AccountID,
+			"cloudflare_api_token":         maskToken(config.APIToken),
+			"cloudflare_user_api_token":    maskToken(config.UserAPIToken),
+			"ttl":                          int64(config.TTL.Seconds()),
+			"max_ttl":                      int64(config.MaxTTL.Seconds()),
+			"disable_periodic_tidy":        config.DisablePeriodicTidy,
+			"include_caller_in_token_name": config.IncludeCallerInTokenName,
+			"allowed_permission_groups":    allowedPermissionGroups,
+			"oauth_client_id":              config.OAuthClientID,
+			"oauth_client_secret":          maskToken(config.OAuthClientSecret),
+			"oauth_redirect_uri":           config.OAuthRedirectURI,
+			"oauth_scopes":                 scopes,
 			// True when a refresh token is stored, which is when the account
 			// context can mint in OAuth mode.
 			"oauth_authorized": grant != nil,
@@ -312,6 +319,9 @@ func mergeAndValidateConfig(existing *cloudflareConfig, createOperation bool, d 
 	}
 	if v, ok := d.GetOk("disable_periodic_tidy"); ok {
 		config.DisablePeriodicTidy = v.(bool)
+	}
+	if v, ok := d.GetOk("include_caller_in_token_name"); ok {
+		config.IncludeCallerInTokenName = v.(bool)
 	}
 	if v, ok := d.GetOk("allowed_permission_groups"); ok {
 		normalized, err := normalizeAllowedPermissionGroups(v.([]string))
