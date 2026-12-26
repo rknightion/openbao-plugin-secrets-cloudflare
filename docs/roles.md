@@ -9,7 +9,7 @@ reader: operator
 A role describes the token the plugin mints: its context, its Cloudflare policies, optional client IP restrictions, whether to derive R2 S3 credentials, and its lease bounds. This page covers the `role/<name>` path. To mint from a role, see [Credentials and leases](credentials.md).
 
 !!! warning "Role writers hold close to account-root authority"
-    The plugin sends a role's `policies` to Cloudflare as written. A parent API token that can create tokens can create them with permissions it does not hold itself, so anyone who can write roles can grant a token almost any permission in the account. To cap which permission groups a mount can mint, set `allowed_permission_groups` on `config` and keep `config` under a different OpenBao policy from `role/*`. `allowed_permission_groups` limits permissions only, not which zones or resources a role targets. See [Configuration](configuration.md#restrict-mintable-permission-groups) and [Security](security.md#1-role-writers-hold-near-account-root-authority).
+    A parent API token that can create tokens can create them with permissions it does not hold itself, so anyone who can write roles can grant a token almost any permission in the account. To cap which permission groups a mount can mint, set `allowed_permission_groups` on `config` and keep `config` under a different OpenBao policy from `role/*`. `allowed_permission_groups` limits permissions only, not which zones or resources a role targets. See [Configuration](configuration.md#restrict-mintable-permission-groups) and [Security](security.md#1-role-writers-hold-near-account-root-authority).
 
 ## Write a role
 
@@ -62,11 +62,11 @@ A role read returns `token_type`, `account_id`, `policies`, `request_ip_in`, `re
 | --- | --- | --- |
 | `effect` | no | `allow` (the default) or `deny`. Any other value is rejected. |
 | `permission_groups` | yes | One or more entries, each `{"id": "..."}` or `{"name": "..."}`. A present-but-blank `id` is rejected, a blank `name` is treated as missing, and an entry with neither is rejected. |
-| `resources` | yes | A non-empty JSON object that names the Cloudflare resources the policy applies to. The plugin passes it to Cloudflare as written. |
+| `resources` | yes | A non-empty JSON object that names the Cloudflare resources the policy applies to. A mint request can select a subset of allow policy keys. See [Resource selection](security.md#resource-selection). |
 
 The array must hold at least one policy.
 
-Reference permission groups by `id`. A `name` costs one extra call to Cloudflare's permission group list on every mint, and fails if more than one group shares the name (`cloudflare permission group name "<name>" is ambiguous`). A name that no group has fails with `unknown cloudflare permission group name "<name>"`. Names match without regard to case. If an entry has both, the `id` is used. Role writes validate `policies` locally without calling Cloudflare and without checking `allowed_permission_groups`; the mount allow list is enforced at mint time after names resolve to IDs.
+Reference permission groups by `id`. A `name` in a retained policy costs one extra call to Cloudflare's permission group list on mint, and fails if more than one group shares the name (`cloudflare permission group name "<name>" is ambiguous`). A name that no group has fails with `unknown cloudflare permission group name "<name>"`. Names match without regard to case. If an entry has both, the `id` is used. Role writes validate `policies` locally without calling Cloudflare and without checking `allowed_permission_groups`; the mount allow list is enforced at mint time after names resolve to IDs.
 
 ## Discover permission groups
 

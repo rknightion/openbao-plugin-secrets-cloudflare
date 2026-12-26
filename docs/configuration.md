@@ -80,7 +80,7 @@ The check makes one page-1 token listing call per static parent token (`GET /acc
 
 ### Unknown fields
 
-Every write endpoint rejects request parameters that are not in its schema with HTTP 400 and the message `unknown field: <name>` (`unknown fields: <a>, <b>` for several). The plugin does not ignore them with a warning. This applies to `config`, `config/rotate-root`, `config/oauth/start`, `role/<name>`, `creds/<name>` and `tidy`. If you move from the upstream project, requests that carry parameters it ignored now fail.
+Every write endpoint rejects request parameters that are not in its schema with HTTP 400 and the message `unknown field: <name>` (`unknown fields: <a>, <b>` for several). This also applies to reads of `creds/<name>` and `permission-groups`. If your existing reads include extra parameters, remove them or correct their spelling; otherwise they now fail before calling Cloudflare. If you move from the upstream project, writes that carry parameters it ignored also fail.
 
 ## Read the configuration
 
