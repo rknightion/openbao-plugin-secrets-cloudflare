@@ -126,7 +126,7 @@ path "cloudflare/creds/dns-editor" {
 
 #### Resource selection
 
-A caller can limit one token by passing `resources` to `creds/<role>`. Each key must appear exactly as written in at least one of the role's allow policies. The plugin does not expand wildcards. It keeps only the selected keys in each allow policy, drops empty allow policies and leaves every deny policy intact. An empty selection or any unmatched key returns HTTP 400 without creating a token.
+A caller can limit one token by passing `resources` to `creds/<role>`. Each key must match a top-level key in the `resources` object of at least one of the role's allow policies exactly, including whitespace. Nested keys cannot be selected separately, and the plugin does not expand wildcards. It keeps only the selected keys in each allow policy, drops empty allow policies and leaves every deny policy intact. An empty selection or any unmatched key returns HTTP 400 without creating a token.
 
 Omitting `resources` keeps the full role policies. Use separate roles and OpenBao ACLs if a caller must never receive the full set of resources.
 

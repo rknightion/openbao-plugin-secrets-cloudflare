@@ -27,7 +27,7 @@ This page lists every path under the mount, the operations each supports and whe
 
 Three paths need no OpenBao token: `info`, `metrics` and `config/oauth/callback`. The callback changes state only for the `state` of an authorisation that an authenticated caller started. See [Security](../security.md).
 
-Every write operation rejects parameters outside the path's schema with HTTP 400. The callback is the exception: it is read-only and ignores extra query parameters.
+Every write operation and reads of `creds/<name>` and `permission-groups` reject parameters outside the path's schema with HTTP 400. The read-only callback ignores extra query parameters. See [Unknown fields](../configuration.md#unknown-fields).
 
 ## Parameters
 
@@ -95,7 +95,10 @@ Response: `token_type` and `permission_groups` (each entry carrying `id`, `name`
 
 | Field | Type | Default |
 | --- | --- | --- |
+| `resources` | comma-separated string or JSON array | all role resources |
 | `ttl` | duration | role or config `ttl` |
+
+See [Resource selection](../security.md#resource-selection) for matching rules.
 
 Response: `token`, `token_id`, `token_name`, `role`, and for roles with `r2_s3_credentials=true`, `r2_access_key_id`, `r2_secret_access_key` and `r2_endpoint`. The response carries a lease.
 
