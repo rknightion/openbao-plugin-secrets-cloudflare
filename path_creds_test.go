@@ -1393,6 +1393,23 @@ func TestCredsTTLOverride(t *testing.T) {
 		}
 	})
 
+	t.Run("misspelt_read_ttl_rejected_without_cloudflare_calls", func(t *testing.T) {
+		b, storage, apiCalls, _ := setupEnv(t, "4h", "3h", "30m", "2h", false)
+		resp, err := b.HandleRequest(context.Background(), &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "creds/r",
+			Storage:   storage,
+			Data:      map[string]any{"ttll": "5m"},
+		})
+		if got := apiCalls.Load(); got != 0 {
+			t.Errorf("misspelt ttl caused %d Cloudflare API calls, want 0", got)
+		}
+		var coded logical.HTTPCodedError
+		if resp != nil || !errors.As(err, &coded) || coded.Code() != http.StatusBadRequest || err.Error() != "unknown field: ttll" {
+			t.Fatalf("read with ttll: err=%v response present=%t, want HTTP 400 unknown field: ttll", err, resp != nil)
+		}
+	})
+
 	t.Run("unknown_write_field_alongside_ttl_rejected_with_400", func(t *testing.T) {
 		ctx := context.Background()
 		b, storage, apiCalls, _ := setupEnv(t, "4h", "3h", "30m", "2h", false)

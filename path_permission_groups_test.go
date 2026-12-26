@@ -164,6 +164,29 @@ func TestPermissionGroups_ContextsAndFiltering(t *testing.T) {
 		}
 	})
 
+	t.Run("misspelt_read_filter_rejected_without_cloudflare_calls", func(t *testing.T) {
+		mu.Lock()
+		before := len(requests)
+		mu.Unlock()
+
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "permission-groups",
+			Storage:   storage,
+			Data:      map[string]any{"nmae": "read"},
+		})
+		mu.Lock()
+		calls := len(requests) - before
+		mu.Unlock()
+		if calls != 0 {
+			t.Errorf("misspelt filter caused %d Cloudflare API calls, want 0", calls)
+		}
+		var coded logical.HTTPCodedError
+		if resp != nil || !errors.As(err, &coded) || coded.Code() != http.StatusBadRequest || err.Error() != "unknown field: nmae" {
+			t.Fatalf("read with nmae: err=%v response present=%t, want HTTP 400 unknown field: nmae", err, resp != nil)
+		}
+	})
+
 	t.Run("user_context", func(t *testing.T) {
 		resp, err := b.HandleRequest(ctx, &logical.Request{
 			Operation: logical.ReadOperation,
