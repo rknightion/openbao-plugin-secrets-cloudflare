@@ -44,7 +44,7 @@ Other rules:
 
 - `cloudflare_account_id` must be 32 lowercase hex characters, or the write fails with `account_id must be a 32-character hex Cloudflare account ID`.
 - `ttl` greater than `max_ttl` fails with `ttl cannot exceed max_ttl`.
-- `ttl` and `max_ttl` take their defaults only when the config is first created. A later write changes only the fields you send.
+- `ttl` and `max_ttl` take their defaults when the config is first created, or when set to `0` (`1h` and `24h`). A later write changes only the fields you send.
 
 ### Restrict mintable permission groups
 
@@ -143,5 +143,6 @@ If OpenBao stops after Cloudflare has rolled the value and before storage holds 
 
 - If it does, the rotation either completed or never reached Cloudflare, and the entry is removed.
 - If Cloudflare answers HTTP 401, the plugin keeps the entry and logs a `CRITICAL` error on every pass until you fix it.
+- If you switch `cloudflare_account_id` or remove the context's credentials, an old account-scoped entry is removed on the next pass.
 
 To fix it, create a new top-level parent token in the Cloudflare dashboard and write it to `cloudflare/config`. If the roll call itself fails with an unknown outcome, the error says so and the entry is kept for the same check.
