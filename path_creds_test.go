@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -1514,6 +1515,78 @@ func TestCredsTTLOverride(t *testing.T) {
 			t.Fatalf("expected 0 Cloudflare API calls, got %d", got)
 		}
 	})
+}
+
+func TestCredsResources(t *testing.T) {
+	const (
+		one    = "com.cloudflare.api.account.zone.one"
+		two    = "com.cloudflare.api.account.zone.two"
+		denied = "com.cloudflare.api.account.zone.other"
+		allow  = `{"effect":"allow","permission_groups":[{"id":"read"}],"resources":`
+		both   = allow + `{"` + one + `":"*","` + two + `":"*"}}`
+		first  = allow + `{"` + one + `":"*"}}`
+		second = `{"effect":"allow","permission_groups":[{"id":"write"}],"resources":{"` + two + `":"*"}}`
+		deny   = `{"effect":"deny","permission_groups":[{"id":"write"}],"resources":{"` + two + `":"*","` + denied + `":"*"}}`
+		full   = `[` + both + `,` + second + `,` + deny + `]`
+	)
+	var creates atomic.Int32
+	var posted atomic.Pointer[any]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeTokenCountEnvelope(w, 0)
+		case http.MethodPost:
+			creates.Add(1)
+			var body struct{ Policies any }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			posted.Store(&body.Policies)
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok","value":"val"}}`)
+		default:
+			t.Errorf("unexpected method %s", r.Method)
+		}
+	}))
+	defer srv.Close()
+	b, storage := newTestBackendWithAPI(t, srv.URL)
+	ctx := context.Background()
+	mustWrite(t, ctx, b, storage, "config", map[string]any{"cloudflare_account_id": testAccountID, "cloudflare_api_token": "parent"})
+	mustWrite(t, ctx, b, storage, "role/zones", map[string]any{"policies": full})
+	for _, tc := range []struct {
+		name string
+		op   logical.Operation
+		data map[string]any
+		want string
+	}{
+		{"one zone", logical.ReadOperation, map[string]any{"resources": one}, `[` + first + `,` + deny + `]`},
+		{"both zones", logical.UpdateOperation, map[string]any{"resources": []any{one, two}}, full},
+		{"omitted", logical.ReadOperation, nil, full},
+		{"unknown alongside known", logical.ReadOperation, map[string]any{"resources": one + ",unknown"}, ""},
+		{"deny only key", logical.UpdateOperation, map[string]any{"resources": denied}, ""},
+		{"empty", logical.UpdateOperation, map[string]any{"resources": []any{}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := creates.Load()
+			resp, err := b.HandleRequest(ctx, &logical.Request{Operation: tc.op, Path: "creds/zones", Storage: storage, Data: tc.data})
+			if tc.want == "" {
+				var coded logical.HTTPCodedError
+				if !errors.As(err, &coded) || coded.Code() != http.StatusBadRequest || creates.Load() != before {
+					t.Fatalf("want 400 without create, got err=%v resp=%v creates=%d", err, resp, creates.Load()-before)
+				}
+				return
+			}
+			if err != nil || resp == nil || resp.Secret == nil || creates.Load() != before+1 {
+				t.Fatalf("expected one mint: err=%v resp=%v", err, resp)
+			}
+			var want any
+			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
+				t.Fatal(err)
+			}
+			if got := *posted.Load(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("posted policies = %v, want %v", got, want)
+			}
+		})
+	}
 }
 
 func TestCredsAllowedPermissionGroups(t *testing.T) {
