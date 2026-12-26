@@ -47,7 +47,7 @@ bao write cloudflare/creds/dns-editor ttl=5m
 | --- | --- | --- | --- |
 | `ttl` | duration | role or config `ttl` | Optional lease TTL for this token, between `1s` and the effective maximum TTL. |
 
-Any other parameter on a write is rejected as an unknown field.
+Any other parameter on a read or a write is rejected as an unknown field with HTTP 400 before the plugin calls Cloudflare.
 
 ### Token names
 

@@ -59,7 +59,7 @@ func pathCreds(b *cloudflareBackend) *framework.Path {
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.ReadOperation: &framework.PathOperation{
-				Callback:                  b.pathCredsRead,
+				Callback:                  withFieldValidator(b.pathCredsRead),
 				ForwardPerformanceStandby: true,
 			},
 			logical.UpdateOperation: &framework.PathOperation{
