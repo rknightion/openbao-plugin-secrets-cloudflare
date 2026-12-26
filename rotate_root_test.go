@@ -650,3 +650,275 @@ func TestRotateRootRejectedInOAuthMode(t *testing.T) {
 		t.Fatalf("cloudflare API got %d requests, want 0", got)
 	}
 }
+
+func TestRotateRootWALRollbackAccountSwitch(t *testing.T) {
+	const (
+		tokID        = "abcdef0123456789abcdef0123456789"
+		newAccountID = "fedcba9876543210fedcba9876543210"
+	)
+
+	t.Run("reaps_account_wal_without_calling_cloudflare_after_account_change", func(t *testing.T) {
+		fake, b, storage, logBuf := newRotateEnvWithLogs(t, "OLD-ACCOUNT-TOKEN", tokID)
+		fake.truncateRollResponse = true
+		ctx := context.Background()
+
+		if _, err := rotate(ctx, b, storage); err == nil {
+			t.Fatal("expected interrupted rotate error, got nil")
+		}
+
+		walIDs, err := framework.ListWAL(ctx, storage)
+		if err != nil || len(walIDs) != 1 {
+			t.Fatalf("expected 1 WAL entry, got %v (err=%v)", walIDs, err)
+		}
+		entry, err := framework.GetWAL(ctx, storage, walIDs[0])
+		if err != nil {
+			t.Fatalf("GetWAL: %v", err)
+		}
+
+		// Operator recovers by switching config to a new Cloudflare account and token.
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"cloudflare_account_id": newAccountID,
+				"cloudflare_api_token":  "NEW-ACCOUNT-TOKEN",
+			},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("update config to new account: err=%v resp=%v", err, resp)
+		}
+
+		fake.mu.Lock()
+		verifyBefore := fake.verifyCalls
+		fake.mu.Unlock()
+
+		cb := b.(*cloudflareBackend)
+		if rbErr := cb.walRollback(ctx, &logical.Request{Storage: storage}, entry.Kind, entry.Data); rbErr != nil {
+			t.Fatalf("expected stale account WAL to reap cleanly after account switch, got %v", rbErr)
+		}
+
+		fake.mu.Lock()
+		verifyAfter := fake.verifyCalls
+		fake.mu.Unlock()
+		if verifyAfter != verifyBefore {
+			t.Fatalf("expected 0 verify calls after account switch, got %d", verifyAfter-verifyBefore)
+		}
+		if strings.Contains(logBuf.String(), "CRITICAL") {
+			t.Fatalf("unexpected CRITICAL log after account switch: %s", logBuf.String())
+		}
+	})
+
+	t.Run("same_account_still_logs_critical_on_401", func(t *testing.T) {
+		fake, b, storage, logBuf := newRotateEnvWithLogs(t, "OLD-ACCOUNT-TOKEN", tokID)
+		fake.truncateRollResponse = true
+		ctx := context.Background()
+
+		if _, err := rotate(ctx, b, storage); err == nil {
+			t.Fatal("expected interrupted rotate error, got nil")
+		}
+
+		walIDs, err := framework.ListWAL(ctx, storage)
+		if err != nil || len(walIDs) != 1 {
+			t.Fatalf("expected 1 WAL entry, got %v (err=%v)", walIDs, err)
+		}
+		entry, err := framework.GetWAL(ctx, storage, walIDs[0])
+		if err != nil {
+			t.Fatalf("GetWAL: %v", err)
+		}
+
+		cb := b.(*cloudflareBackend)
+		rbErr := cb.walRollback(ctx, &logical.Request{Storage: storage}, entry.Kind, entry.Data)
+		if rbErr == nil || !strings.Contains(rbErr.Error(), "no longer authenticates") {
+			t.Fatalf("expected CRITICAL auth error for same account, got %v", rbErr)
+		}
+		if !strings.Contains(logBuf.String(), "CRITICAL") {
+			t.Fatalf("expected CRITICAL log for same account, got %q", logBuf.String())
+		}
+	})
+
+	t.Run("user_wal_still_verifies_user_token_after_account_change", func(t *testing.T) {
+		var mu sync.Mutex
+		var paths []string
+		validUserToken := "VALID-USER-TOKEN"
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if bearer != validUserToken {
+				writeEnvelope(w, http.StatusUnauthorized, `{"success":false,"errors":[{"code":10000,"message":"invalid token"}]}`)
+				return
+			}
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"`+tokID+`","status":"active"}}`)
+		}))
+		defer srv.Close()
+
+		logBuf := &syncBuffer{}
+		storage := &logical.InmemStorage{}
+		conf := logical.TestBackendConfig()
+		conf.StorageView = storage
+		conf.Logger = hclog.New(&hclog.LoggerOptions{
+			Name:   "rotate-root-test",
+			Output: logBuf,
+			Level:  hclog.Trace,
+		})
+		cb := newBackend(newPluginMetrics(prometheus.NewRegistry()))
+		cb.apiBaseURL = srv.URL
+		if err := cb.Setup(context.Background(), conf); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+
+		ctx := context.Background()
+		mustWrite(t, ctx, cb, storage, "config", map[string]interface{}{
+			"cloudflare_account_id":     newAccountID,
+			"cloudflare_api_token":      "NEW-ACCOUNT-TOKEN",
+			"cloudflare_user_api_token": "OLD-USER-TOKEN",
+		})
+
+		walData := map[string]interface{}{
+			"token_type": tokenTypeUser,
+			"account_id": testAccountID,
+			"token_id":   tokID,
+		}
+		rbErr := cb.walRollback(ctx, &logical.Request{Storage: storage}, walKindRotateRoot, walData)
+		if rbErr == nil || !strings.Contains(rbErr.Error(), "no longer authenticates") {
+			t.Fatalf("expected user WAL 401 error after account change, got %v", rbErr)
+		}
+		if !strings.Contains(logBuf.String(), "CRITICAL") {
+			t.Fatalf("expected CRITICAL log for invalid user token, got %q", logBuf.String())
+		}
+
+		mu.Lock()
+		gotPaths := append([]string(nil), paths...)
+		mu.Unlock()
+		if len(gotPaths) != 1 || gotPaths[0] != "GET /user/tokens/verify" {
+			t.Fatalf("expected GET /user/tokens/verify, got %v", gotPaths)
+		}
+
+		// Replacing user token allows the user WAL to be reaped.
+		resp, err := cb.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data:      map[string]interface{}{"cloudflare_user_api_token": validUserToken},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("update user token: err=%v resp=%v", err, resp)
+		}
+		if rbErr := cb.walRollback(ctx, &logical.Request{Storage: storage}, walKindRotateRoot, walData); rbErr != nil {
+			t.Fatalf("expected user WAL to reap once user token is valid, got %v", rbErr)
+		}
+	})
+
+	t.Run("legacy_account_wal_without_account_id_verifies_current_account", func(t *testing.T) {
+		var mu sync.Mutex
+		var paths []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"`+tokID+`","status":"active"}}`)
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+		cb, storage := newTestBackendWithAPI(t, srv.URL)
+		mustWrite(t, ctx, cb, storage, "config", map[string]interface{}{
+			"cloudflare_account_id": newAccountID,
+			"cloudflare_api_token":  "ACCOUNT-TOKEN",
+		})
+
+		walData := map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"token_id":   tokID,
+		}
+		if err := cb.walRollback(ctx, &logical.Request{Storage: storage}, walKindRotateRoot, walData); err != nil {
+			t.Fatalf("expected legacy account WAL without account_id to verify current account and reap, got %v", err)
+		}
+
+		mu.Lock()
+		gotPaths := append([]string(nil), paths...)
+		mu.Unlock()
+		wantPath := "GET /accounts/" + newAccountID + "/tokens/verify"
+		if len(gotPaths) != 1 || gotPaths[0] != wantPath {
+			t.Fatalf("expected %q, got %v", wantPath, gotPaths)
+		}
+	})
+}
+
+func TestRotateRootWALRollbackReleasesLockDuringVerify(t *testing.T) {
+	const tokID = "abcdef0123456789abcdef0123456789"
+	verifyStarted := make(chan struct{})
+	releaseVerify := make(chan struct{})
+	var verifyOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		verifyOnce.Do(func() {
+			close(verifyStarted)
+		})
+		<-releaseVerify
+		writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"`+tokID+`","status":"active"}}`)
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	cb, storage := newTestBackendWithAPI(t, srv.URL)
+	mustWrite(t, ctx, cb, storage, "config", map[string]interface{}{
+		"cloudflare_account_id": testAccountID,
+		"cloudflare_api_token":  "PARENT-TOKEN",
+	})
+
+	rbDone := make(chan error, 1)
+	go func() {
+		rbDone <- cb.walRollback(ctx, &logical.Request{Storage: storage}, walKindRotateRoot, map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"account_id": testAccountID,
+			"token_id":   tokID,
+		})
+	}()
+
+	select {
+	case <-verifyStarted:
+	case <-time.After(5 * time.Second):
+		close(releaseVerify)
+		t.Fatal("timed out waiting for walRollback verify call")
+	}
+
+	// Writing a role requires b.lock.Lock(); completing while verifyToken is
+	// blocked proves b.lock was released before calling Cloudflare.
+	roleDone := make(chan error, 1)
+	go func() {
+		resp, err := cb.HandleRequest(ctx, &logical.Request{
+			Operation: logical.CreateOperation,
+			Path:      "role/concurrent",
+			Storage:   storage,
+			Data: map[string]interface{}{
+				"token_type": tokenTypeAccount,
+				"policies":   testPoliciesAccount,
+			},
+		})
+		if err == nil && resp != nil && resp.IsError() {
+			err = resp.Error()
+		}
+		roleDone <- err
+	}()
+
+	select {
+	case err := <-roleDone:
+		if err != nil {
+			close(releaseVerify)
+			t.Fatalf("concurrent role write failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(releaseVerify)
+		t.Fatal("role write blocked while walRollback was waiting on Cloudflare")
+	}
+
+	close(releaseVerify)
+	if err := <-rbDone; err != nil {
+		t.Fatalf("walRollback failed: %v", err)
+	}
+}
