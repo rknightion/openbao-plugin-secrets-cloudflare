@@ -36,15 +36,16 @@ token_name         obao-dns-editor-<unix-time>-<8-hex>
 | `role` | The role that minted the token. |
 | `r2_access_key_id`, `r2_secret_access_key`, `r2_endpoint` | Present only for roles with `r2_s3_credentials=true`. See [R2 S3 credentials](#r2-s3-credentials). |
 
-You can pass an optional `ttl` parameter on either a read or a write:
+You can limit the lease time and select resources on either a read or a write. Replace `<zone-id>` with a zone listed in the role:
 
 ```sh
 bao read cloudflare/creds/dns-editor ttl=5m
-bao write cloudflare/creds/dns-editor ttl=5m
+bao write cloudflare/creds/dns-editor ttl=5m resources='com.cloudflare.api.account.zone.<zone-id>'
 ```
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
+| `resources` | comma-separated string or JSON array | all role resources | Select exact keys from allow policies for this token. See [Resource selection](security.md#resource-selection). |
 | `ttl` | duration | role or config `ttl` | Optional lease TTL for this token, between `1s` and the effective maximum TTL. |
 
 Any other parameter on a read or a write is rejected as an unknown field with HTTP 400 before the plugin calls Cloudflare.

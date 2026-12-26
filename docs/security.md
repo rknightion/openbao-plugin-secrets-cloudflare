@@ -124,6 +124,12 @@ path "cloudflare/creds/dns-editor" {
 }
 ```
 
+#### Resource selection
+
+A caller can limit one token by passing `resources` to `creds/<role>`. Each key must appear exactly as written in at least one of the role's allow policies. The plugin does not expand wildcards. It keeps only the selected keys in each allow policy, drops empty allow policies and leaves every deny policy intact. An empty selection or any unmatched key returns HTTP 400 without creating a token.
+
+Omitting `resources` keeps the full role policies. Use separate roles and OpenBao ACLs if a caller must never receive the full set of resources.
+
 ### 2. Token quota exhaustion by `creds` holders
 
 Cloudflare enforces a **500-token** quota per account (and a **50-token** quota per user). Probe 9 demonstrates that expired tokens remain in Cloudflare's token list with `status` still reported as `active` and continue counting toward `total_count` (both with and without `include_expired`) until explicitly deleted.

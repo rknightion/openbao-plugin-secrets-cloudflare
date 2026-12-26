@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -77,6 +78,10 @@ func pathCreds(b *cloudflareBackend) *framework.Path {
 				Type:        framework.TypeLowerCaseString,
 				Description: "Name of the role to generate a token from.",
 				Required:    true,
+			},
+			"resources": {
+				Type:        framework.TypeCommaStringSlice,
+				Description: "Optional list of exact resource keys from the role's allow policies. Deny policies always apply.",
 			},
 			"ttl": {
 				Type:        framework.TypeSignedDurationSecond,
@@ -176,6 +181,17 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 		maxTTL = requestedTTL
 	}
 
+	policies, err := parsePolicies(string(role.Policies))
+	if err != nil {
+		return nil, fmt.Errorf("role %q has invalid stored policies: %w", roleName, err)
+	}
+	if raw, present := d.Raw["resources"]; present {
+		policies, err = selectResources(policies, raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Select the parent credential for this role's token context; fail clearly
 	// if that context is not configured.
 	parentToken, err := b.parentCredential(ctx, req.Storage, config, scope.Type)
@@ -187,13 +203,7 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 	}
 	client := b.newClient(parentToken)
 
-	// Parse the role's stored policies and resolve permission group names → IDs.
-	// The live permission group catalog is only fetched when a policy actually
-	// references a group by name; ID-only policies skip the extra round-trip.
-	policies, err := parsePolicies(string(role.Policies))
-	if err != nil {
-		return nil, fmt.Errorf("role %q has invalid stored policies: %w", roleName, err)
-	}
+	// Only fetch the catalog when a retained policy references a group by name.
 	var groups []permissionGroup
 	if policiesNeedNameResolution(policies) {
 		groups, err = client.listPermissionGroups(ctx, scope)
@@ -401,6 +411,65 @@ func (b *cloudflareBackend) createTokenWithinSafetyBudget(ctx context.Context, c
 	}
 
 	return client.createToken(ctx, scope, req)
+}
+
+// selectResources uses the raw input so SDK trimming and type coercion cannot
+// turn a different value into an exact match. Policies belong to this mint.
+func selectResources(policies []policy, raw any) ([]policy, error) {
+	var keys []string
+	switch v := raw.(type) {
+	case string:
+		keys = strings.Split(v, ",")
+	case []string:
+		keys = v
+	case []any:
+		for _, item := range v {
+			key, _ := item.(string)
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, logical.CodedError(http.StatusBadRequest, "resources must contain at least one key")
+	}
+	matched := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		if key == "" {
+			return nil, logical.CodedError(http.StatusBadRequest, "resources must contain non-empty strings")
+		}
+		matched[key] = false
+	}
+
+	selected := make([]policy, 0, len(policies))
+	for _, p := range policies {
+		if p.Effect == "allow" {
+			var resources map[string]json.RawMessage
+			if err := json.Unmarshal(p.Resources, &resources); err != nil {
+				return nil, err
+			}
+			for key := range resources {
+				if _, requested := matched[key]; requested {
+					matched[key] = true
+				} else {
+					delete(resources, key)
+				}
+			}
+			if len(resources) == 0 {
+				continue
+			}
+			filtered, err := json.Marshal(resources)
+			if err != nil {
+				return nil, err
+			}
+			p.Resources = filtered
+		}
+		selected = append(selected, p)
+	}
+	for _, found := range matched {
+		if !found {
+			return nil, logical.CodedError(http.StatusBadRequest, "each resource must match a key in a role allow policy")
+		}
+	}
+	return selected, nil
 }
 
 // policiesNeedNameResolution reports whether any policy references a permission
