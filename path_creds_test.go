@@ -121,7 +121,8 @@ func TestCredsStandbyForwarding(t *testing.T) {
 
 // TestCredsErrorsHideCloudflareDetails verifies that credential callers see
 // only safe Cloudflare failure metadata, not configured destinations, account
-// identifiers, parent tokens, or upstream error messages.
+// identifiers, parent tokens, or upstream error messages. It also checks the
+// status OpenBao serves for those upstream failures.
 func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 	const (
 		parentToken    = "test-parent-token-sensitive-value"
@@ -129,9 +130,11 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 		upstreamText   = "private routing detail"
 		permissionID   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		permissionName = "Synthetic Permission"
+		namedPolicy    = `[{"permission_groups":[{"name":"` + permissionName + `"}],` +
+			`"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`
 	)
 
-	assertSafeError := func(t *testing.T, err error, method string, wantStatusAndCode bool) {
+	assertSafeError := func(t *testing.T, err error, method string) {
 		t.Helper()
 		if err == nil {
 			t.Fatal("expected credential request to return an error")
@@ -145,28 +148,18 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 		if !strings.Contains(got, method) {
 			t.Fatalf("credential error %q does not identify %s operation", got, method)
 		}
-		if wantStatusAndCode && (!strings.Contains(got, "status 400") || !strings.Contains(got, "code 7003")) {
-			t.Fatalf("credential error %q does not retain safe status and code", got)
-		}
 	}
 
 	for _, tc := range []struct {
-		name     string
-		method   string
-		policies string
+		name, method, policies, wantPrefix string
+		upstream, wantStatus               int
 	}{
-		{
-			name:   "permission_group_lookup",
-			method: http.MethodGet,
-			policies: `[{"permission_groups":[{"name":"` + permissionName + `"}],` +
-				`"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`,
-		},
-		{
-			name:   "token_creation",
-			method: http.MethodPost,
-			policies: `[{"permission_groups":[{"id":"` + permissionID + `"}],` +
-				`"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`,
-		},
+		{"permission_group_lookup", http.MethodGet, namedPolicy, "error listing cloudflare permission groups: ", 400, 502},
+		{"token_count", http.MethodGet, testPoliciesAccount, "error creating cloudflare token: checking cloudflare token safety budget: ", 403, 502},
+		{"token_creation_rejected", http.MethodPost, testPoliciesAccount, "error creating cloudflare token: ", 400, 502},
+		{"token_creation_rate_limited", http.MethodPost, testPoliciesAccount, "error creating cloudflare token: ", 429, 429},
+		{"token_creation_forbidden", http.MethodPost, testPoliciesAccount, "error creating cloudflare token: ", 403, 502},
+		{"token_creation_server_error", http.MethodPost, testPoliciesAccount, "error creating cloudflare token: ", 500, 502},
 	} {
 		t.Run(tc.name+"_upstream_error", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +170,8 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 				if r.Method != tc.method {
 					t.Errorf("request method = %s, want %s", r.Method, tc.method)
 				}
-				writeEnvelope(w, http.StatusBadRequest, fmt.Sprintf(
+				w.Header().Set("Retry-After", "60") // Do not wait on the synthetic rate limit.
+				writeEnvelope(w, tc.upstream, fmt.Sprintf(
 					`{"success":false,"errors":[{"code":7003,"message":"%s from https://%s/accounts/%s for token %s"}]}`,
 					upstreamText, privateHost, testAccountID, parentToken,
 				))
@@ -203,7 +197,16 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 			if resp != nil {
 				t.Fatalf("credential failure returned response %#v", resp)
 			}
-			assertSafeError(t, err, tc.method, true)
+			assertSafeError(t, err, tc.method)
+			wantMessage := fmt.Sprintf("%scloudflare API %s failed (status %d, code 7003)", tc.wantPrefix, tc.method, tc.upstream)
+			if err.Error() != wantMessage {
+				t.Errorf("mint error = %q, want %q", err.Error(), wantMessage)
+			}
+			w := httptest.NewRecorder()
+			logical.RespondError(w, http.StatusInternalServerError, err)
+			if w.Code != tc.wantStatus {
+				t.Errorf("mint HTTP status = %d, want %d", w.Code, tc.wantStatus)
+			}
 		})
 	}
 
@@ -228,7 +231,7 @@ func TestCredsErrorsHideCloudflareDetails(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("credential failure returned response %#v", resp)
 		}
-		assertSafeError(t, err, http.MethodGet, false)
+		assertSafeError(t, err, http.MethodGet)
 	})
 }
 
