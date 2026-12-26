@@ -1360,3 +1360,294 @@ func TestConfigAllowedPermissionGroups(t *testing.T) {
 		}
 	})
 }
+
+func TestConfigTTLZeroNormalization(t *testing.T) {
+	t.Run("rejects_max_ttl_zero_when_ttl_exceeds_default_max", func(t *testing.T) {
+		ctx := context.Background()
+
+		t.Run("create", func(t *testing.T) {
+			b, storage := newTestBackend(t)
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  "parent-token",
+					"ttl":                   "36h",
+					"max_ttl":               0,
+				},
+			})
+			if err != nil {
+				t.Fatalf("unexpected hard error: %v", err)
+			}
+			if resp == nil || !resp.IsError() || !strings.Contains(resp.Error().Error(), "ttl cannot exceed max_ttl") {
+				t.Fatalf("expected ttl cannot exceed max_ttl error, got resp=%#v", resp)
+			}
+		})
+
+		t.Run("update", func(t *testing.T) {
+			b, storage := newTestBackend(t)
+			mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+				"cloudflare_account_id": testAccountID,
+				"cloudflare_api_token":  "parent-token",
+				"ttl":                   "36h",
+				"max_ttl":               "48h",
+			})
+
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data:      map[string]interface{}{"max_ttl": 0},
+			})
+			if err != nil {
+				t.Fatalf("unexpected hard error: %v", err)
+			}
+			if resp == nil || !resp.IsError() || !strings.Contains(resp.Error().Error(), "ttl cannot exceed max_ttl") {
+				t.Fatalf("expected ttl cannot exceed max_ttl error, got resp=%#v", resp)
+			}
+
+			// Stored config must remain intact so subsequent partial updates still work.
+			partialResp, partialErr := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data:      map[string]interface{}{"disable_periodic_tidy": true},
+			})
+			if partialErr != nil || (partialResp != nil && partialResp.IsError()) {
+				t.Fatalf("subsequent partial update failed: err=%v resp=%v", partialErr, partialResp)
+			}
+		})
+	})
+
+	t.Run("rejects_ttl_zero_when_max_ttl_below_default_ttl", func(t *testing.T) {
+		ctx := context.Background()
+
+		t.Run("create", func(t *testing.T) {
+			b, storage := newTestBackend(t)
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data: map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  "parent-token",
+					"ttl":                   0,
+					"max_ttl":               "30m",
+				},
+			})
+			if err != nil {
+				t.Fatalf("unexpected hard error: %v", err)
+			}
+			if resp == nil || !resp.IsError() || !strings.Contains(resp.Error().Error(), "ttl cannot exceed max_ttl") {
+				t.Fatalf("expected ttl cannot exceed max_ttl error, got resp=%#v", resp)
+			}
+		})
+
+		t.Run("update", func(t *testing.T) {
+			b, storage := newTestBackend(t)
+			mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+				"cloudflare_account_id": testAccountID,
+				"cloudflare_api_token":  "parent-token",
+				"ttl":                   "15m",
+				"max_ttl":               "30m",
+			})
+
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data:      map[string]interface{}{"ttl": 0},
+			})
+			if err != nil {
+				t.Fatalf("unexpected hard error: %v", err)
+			}
+			if resp == nil || !resp.IsError() || !strings.Contains(resp.Error().Error(), "ttl cannot exceed max_ttl") {
+				t.Fatalf("expected ttl cannot exceed max_ttl error, got resp=%#v", resp)
+			}
+
+			partialResp, partialErr := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data:      map[string]interface{}{"disable_periodic_tidy": true},
+			})
+			if partialErr != nil || (partialResp != nil && partialResp.IsError()) {
+				t.Fatalf("subsequent partial update failed: err=%v resp=%v", partialErr, partialResp)
+			}
+		})
+	})
+
+	t.Run("valid_zero_resets_persist_and_read_back_defaults", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage := newTestBackend(t)
+
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+			"cloudflare_account_id": testAccountID,
+			"cloudflare_api_token":  "parent-token",
+			"ttl":                   0,
+			"max_ttl":               0,
+		})
+		readResp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "config",
+			Storage:   storage,
+		})
+		if err != nil || readResp == nil {
+			t.Fatalf("read after zero create: err=%v resp=%v", err, readResp)
+		}
+		if readResp.Data["ttl"] != int64(defaultTTL.Seconds()) || readResp.Data["max_ttl"] != int64(defaultMax.Seconds()) {
+			t.Fatalf("got ttl=%v max_ttl=%v, want (%d, %d)", readResp.Data["ttl"], readResp.Data["max_ttl"], int64(defaultTTL.Seconds()), int64(defaultMax.Seconds()))
+		}
+		rawEntry, err := storage.Get(ctx, configStoragePath)
+		if err != nil || rawEntry == nil {
+			t.Fatalf("raw storage.Get: err=%v entry=%v", err, rawEntry)
+		}
+		var stored cloudflareConfig
+		if err := rawEntry.DecodeJSON(&stored); err != nil {
+			t.Fatalf("DecodeJSON: %v", err)
+		}
+		if stored.TTL != defaultTTL || stored.MaxTTL != defaultMax {
+			t.Fatalf("persisted zero values were not normalized: got (%s, %s), want (%s, %s)", stored.TTL, stored.MaxTTL, defaultTTL, defaultMax)
+		}
+
+		// Raise ttl to 12h and max_ttl to 36h, then reset max_ttl=0 -> 24h.
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data:      map[string]interface{}{"ttl": "12h", "max_ttl": "36h"},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("update ttl=12h max_ttl=36h: err=%v resp=%v", err, resp)
+		}
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data:      map[string]interface{}{"max_ttl": 0},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("reset max_ttl=0: err=%v resp=%v", err, resp)
+		}
+		cfg, err := getConfig(ctx, storage)
+		if err != nil {
+			t.Fatalf("getConfig: %v", err)
+		}
+		if cfg.TTL != 12*time.Hour || cfg.MaxTTL != defaultMax {
+			t.Fatalf("after max_ttl=0 reset got (%s, %s), want (12h, 24h)", cfg.TTL, cfg.MaxTTL)
+		}
+
+		// Set ttl=30m and max_ttl=2h, then reset ttl=0 -> 1h.
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data:      map[string]interface{}{"ttl": "30m", "max_ttl": "2h"},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("update ttl=30m max_ttl=2h: err=%v resp=%v", err, resp)
+		}
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data:      map[string]interface{}{"ttl": 0},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("reset ttl=0: err=%v resp=%v", err, resp)
+		}
+		cfg, err = getConfig(ctx, storage)
+		if err != nil {
+			t.Fatalf("getConfig: %v", err)
+		}
+		if cfg.TTL != defaultTTL || cfg.MaxTTL != 2*time.Hour {
+			t.Fatalf("after ttl=0 reset got (%s, %s), want (1h, 2h)", cfg.TTL, cfg.MaxTTL)
+		}
+	})
+
+	t.Run("already_affected_configs_can_be_repaired", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			storedJSON string
+			repairData map[string]interface{}
+			wantTTL    int64
+			wantMaxTTL int64
+		}{
+			{
+				name:       "ttl_36h_max_ttl_0_repaired_with_max_ttl_48h",
+				storedJSON: `{"cloudflare_account_id":"` + testAccountID + `","cloudflare_api_token":"parent-token","ttl":129600000000000,"max_ttl":0}`,
+				repairData: map[string]interface{}{"max_ttl": "48h"},
+				wantTTL:    int64((36 * time.Hour).Seconds()),
+				wantMaxTTL: int64((48 * time.Hour).Seconds()),
+			},
+			{
+				name:       "ttl_36h_max_ttl_0_repaired_with_ttl_12h",
+				storedJSON: `{"cloudflare_account_id":"` + testAccountID + `","cloudflare_api_token":"parent-token","ttl":129600000000000,"max_ttl":0}`,
+				repairData: map[string]interface{}{"ttl": "12h"},
+				wantTTL:    int64((12 * time.Hour).Seconds()),
+				wantMaxTTL: int64(defaultMax.Seconds()),
+			},
+			{
+				name:       "ttl_0_max_ttl_30m_repaired_with_ttl_15m",
+				storedJSON: `{"cloudflare_account_id":"` + testAccountID + `","cloudflare_api_token":"parent-token","ttl":0,"max_ttl":1800000000000}`,
+				repairData: map[string]interface{}{"ttl": "15m"},
+				wantTTL:    int64((15 * time.Minute).Seconds()),
+				wantMaxTTL: int64((30 * time.Minute).Seconds()),
+			},
+			{
+				name:       "ttl_0_max_ttl_30m_repaired_with_max_ttl_2h",
+				storedJSON: `{"cloudflare_account_id":"` + testAccountID + `","cloudflare_api_token":"parent-token","ttl":0,"max_ttl":1800000000000}`,
+				repairData: map[string]interface{}{"max_ttl": "2h"},
+				wantTTL:    int64(defaultTTL.Seconds()),
+				wantMaxTTL: int64((2 * time.Hour).Seconds()),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				b, storage := newTestBackend(t)
+				if err := storage.Put(ctx, &logical.StorageEntry{
+					Key:   configStoragePath,
+					Value: []byte(tc.storedJSON),
+				}); err != nil {
+					t.Fatalf("put affected config: %v", err)
+				}
+
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.UpdateOperation,
+					Path:      "config",
+					Storage:   storage,
+					Data:      tc.repairData,
+				})
+				if err != nil || (resp != nil && resp.IsError()) {
+					t.Fatalf("repair update failed: err=%v resp=%v", err, resp)
+				}
+
+				readResp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.ReadOperation,
+					Path:      "config",
+					Storage:   storage,
+				})
+				if err != nil || readResp == nil {
+					t.Fatalf("read after repair: err=%v resp=%v", err, readResp)
+				}
+				if readResp.Data["ttl"] != tc.wantTTL || readResp.Data["max_ttl"] != tc.wantMaxTTL {
+					t.Fatalf("got (%v, %v), want (%d, %d)", readResp.Data["ttl"], readResp.Data["max_ttl"], tc.wantTTL, tc.wantMaxTTL)
+				}
+
+				partialResp, partialErr := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.UpdateOperation,
+					Path:      "config",
+					Storage:   storage,
+					Data:      map[string]interface{}{"disable_periodic_tidy": true},
+				})
+				if partialErr != nil || (partialResp != nil && partialResp.IsError()) {
+					t.Fatalf("partial update after repair failed: err=%v resp=%v", partialErr, partialResp)
+				}
+			})
+		}
+	})
+}
