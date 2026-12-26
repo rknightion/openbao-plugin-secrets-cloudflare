@@ -143,5 +143,6 @@ If OpenBao stops after Cloudflare has rolled the value and before storage holds 
 
 - If it does, the rotation either completed or never reached Cloudflare, and the entry is removed.
 - If Cloudflare answers HTTP 401, the plugin keeps the entry and logs a `CRITICAL` error on every pass until you fix it.
+- If you switch `cloudflare_account_id` or remove the context's credentials, an old account-scoped entry is removed on the next pass.
 
 To fix it, create a new top-level parent token in the Cloudflare dashboard and write it to `cloudflare/config`. If the roll call itself fails with an unknown outcome, the error says so and the entry is kept for the same check.

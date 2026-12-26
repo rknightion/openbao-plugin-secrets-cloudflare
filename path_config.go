@@ -571,10 +571,9 @@ func (b *cloudflareBackend) walRollback(ctx context.Context, req *logical.Reques
 	accountID, _ := entry["account_id"].(string)
 	tokenID, _ := entry["token_id"].(string)
 
-	b.lock.Lock()
-	defer b.lock.Unlock()
-
+	b.lock.RLock()
 	config, err := getConfig(ctx, req.Storage)
+	b.lock.RUnlock()
 	if err != nil {
 		return err
 	}
@@ -588,6 +587,17 @@ func (b *cloudflareBackend) walRollback(ctx context.Context, req *logical.Reques
 	}
 
 	scope := tokenScope{Type: tokenType, AccountID: accountID}
+	if tokenType == tokenTypeAccount || tokenType == "" {
+		if accountID != "" && config.AccountID != accountID {
+			// Config switched to a different account; this WAL entry belongs
+			// to the old account and can be reaped.
+			return nil
+		}
+		if scope.AccountID == "" {
+			scope.AccountID = config.AccountID
+		}
+	}
+
 	if _, err := b.newClient(token).verifyToken(ctx, scope); err != nil {
 		var apiErr *cfError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
