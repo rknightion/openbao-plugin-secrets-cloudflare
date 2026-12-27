@@ -71,7 +71,7 @@ test filter="":
     CGO_ENABLED=1 go test -race -coverprofile=coverage.out {{ if filter == "" { "./..." } else { "-run " + quote(filter) + " ./..." } }}
 
 # renovate: datasource=github-releases depName=openbao/openbao
-bao_version := "2.7.3"
+bao_version := "2.7.4"
 
 # run the OpenBao integration suite against the pinned OpenBao release
 [group('check')]
