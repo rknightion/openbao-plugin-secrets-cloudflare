@@ -67,6 +67,7 @@ bao secrets enable -path=cloudflare openbao-plugin-secrets-cloudflare
     bao plugin register \
         -sha256="$SHASUM" \
         -command="openbao-plugin-secrets-cloudflare" \
+        -version="<release-tag>" \
         secret openbao-plugin-secrets-cloudflare
     bao secrets enable -path=cloudflare openbao-plugin-secrets-cloudflare
     ```
@@ -77,7 +78,7 @@ A release binary reports its version and commit when you run it with `--version`
 /openbao/plugins/openbao-plugin-secrets-cloudflare --version
 ```
 
-If you register a plugin with a version, the version must match the one the binary reports. OpenBao rejects a mismatch with a `version mismatch` error. A binary built without release metadata, such as one from `just build`, reports no version.
+If you register a plugin with `-version`, the version must match the one the binary reports. OpenBao rejects a mismatch with a `version mismatch` error. A binary built without release metadata, such as one from `just build`, reports no version, so omit `-version` when registering a local development build.
 
 ## Check the mount
 
@@ -92,6 +93,84 @@ The response carries `project_name`, `project_docs`, `build_version` and `build_
 ## Several mounts
 
 You can enable the engine at more than one path, in more than one namespace. OpenBao runs a single plugin process for all of them, because the plugin is served multiplexed. Metrics are therefore shared by every mount on a node. See [Observability](observability.md).
+
+## Upgrade and rollback
+
+### Versioned binary upgrade
+
+Register each release under a version-specific binary name while leaving the existing binary in `plugin_directory`, so you can switch mounts cleanly and keep the earlier binary available for rollback:
+
+1. Verify the new binary checksum and install it alongside the existing binary:
+
+    ```sh
+    sha256sum --ignore-missing -c checksums.txt
+    install -m 0755 openbao-plugin-secrets-cloudflare_linux_amd64 \
+        /openbao/plugins/openbao-plugin-secrets-cloudflare-<release-tag>
+    ```
+
+2. Register the versioned binary in the plugin catalogue:
+
+    ```sh
+    SHASUM=$(sha256sum /openbao/plugins/openbao-plugin-secrets-cloudflare-<release-tag> | cut -d ' ' -f1)
+    bao plugin register \
+        -sha256="$SHASUM" \
+        -command="openbao-plugin-secrets-cloudflare-<release-tag>" \
+        -version="<release-tag>" \
+        secret openbao-plugin-secrets-cloudflare
+    ```
+
+3. Tune the mount to the new version and reload it:
+
+    ```sh
+    bao secrets tune -plugin-version="<release-tag>" cloudflare
+    bao plugin reload -mounts=cloudflare/
+    ```
+
+4. Check `bao read cloudflare/info` and `bao secrets list -detailed` to confirm the running version.
+
+### Declarative OCI upgrade
+
+1. Update `image`, `version`, and `sha256sum` in the `plugin "secret" "openbao-plugin-secrets-cloudflare"` block of your OpenBao configuration.
+2. Trigger OpenBao to download and register the new release - send `SIGHUP` when `plugin_auto_download = true`, or run `bao plugin init -config=/path/to/openbao.hcl` first when `plugin_auto_download = false`.
+3. Active mounts stay on their previous version until tuned and reloaded:
+
+    ```sh
+    bao secrets tune -plugin-version="<release-tag>" cloudflare
+    bao plugin reload -mounts=cloudflare/
+    ```
+
+### Multi-node clusters
+
+In a cluster, follow this order so no node drops the mount:
+
+1. Put the new binary (or updated declarative configuration and downloaded plugin) on **every** node before running `bao secrets tune`. Any node lacking the tuned version loses the mount and answers `404` until the binary is present and reloaded on that node.
+2. Reload every node in the cluster with `-scope=global`:
+
+    ```sh
+    bao plugin reload -mounts=cloudflare/ -scope=global
+    ```
+
+    Without `-scope=global`, only the node handling the request reloads and the remaining nodes stay on the previous binary.
+3. Read `cloudflare/info` on each node directly, because `info` reports the build running on the node that answers the request.
+
+### Rollback
+
+Configuration, roles, OAuth grants, and active leases stay in OpenBao storage across version switches. When the previous binary remains in `plugin_directory` and registered under its release tag, tune the mount back and reload (adding `-scope=global` in a cluster):
+
+```sh
+bao secrets tune -plugin-version="<previous-release-tag>" cloudflare
+bao plugin reload -mounts=cloudflare/
+```
+
+Verify the active version with `bao read cloudflare/info`.
+
+!!! warning "Rolling back to `v0.1.5` stops enforcing `allowed_permission_groups`"
+    `v0.1.5` does not implement or enforce `allowed_permission_groups`. If a mount uses
+    `allowed_permission_groups` in `v0.1.6` or later and you roll back to `v0.1.5`, token mints
+    on `creds/<role>` stop enforcing that allow list (and any write to `config` while running
+    `v0.1.5` drops the field from stored configuration). Review `role/*` permissions and OpenBao
+    ACL policies before rolling back to `v0.1.5` if the mount relies on
+    `allowed_permission_groups` as a permission boundary.
 
 ## Next steps
 
