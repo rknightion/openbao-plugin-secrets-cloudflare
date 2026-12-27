@@ -131,7 +131,19 @@ Register each release under a version-specific binary name while leaving the exi
 ### Declarative OCI upgrade
 
 1. Update `image`, `version`, and `sha256sum` in the `plugin "secret" "openbao-plugin-secrets-cloudflare"` block of your OpenBao configuration.
-2. Trigger OpenBao to download and register the new release - send `SIGHUP` when `plugin_auto_download = true`, or run `bao plugin init -config=/path/to/openbao.hcl` first when `plugin_auto_download = false`.
+2. Download the new release and register it in the plugin catalogue:
+    - When `plugin_auto_download = true`, send `SIGHUP` to OpenBao to download the OCI plugin binary. If `plugin_auto_register = true`, `SIGHUP` also registers the new version in the plugin catalogue; if `plugin_auto_register = false`, register it manually as shown below.
+    - When `plugin_auto_download = false`, run `bao plugin init -config=/path/to/openbao.hcl` to download the OCI plugin binary into `plugin_directory`. Because `bao plugin init` does not register the plugin in OpenBao's plugin catalogue, follow it with `SIGHUP` (when `plugin_auto_register = true`) to reload the configuration and register the new version automatically, or register it explicitly with `bao plugin register` (when `plugin_auto_register = false`):
+
+        ```sh
+        SHASUM=$(sha256sum /openbao/plugins/secret-openbao-plugin-secrets-cloudflare-<release-tag> | cut -d ' ' -f1)
+        bao plugin register \
+            -sha256="$SHASUM" \
+            -command="secret-openbao-plugin-secrets-cloudflare-<release-tag>" \
+            -version="<release-tag>" \
+            secret openbao-plugin-secrets-cloudflare
+        ```
+
 3. Active mounts stay on their previous version until tuned and reloaded:
 
     ```sh
