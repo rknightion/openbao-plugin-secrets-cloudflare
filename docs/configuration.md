@@ -43,8 +43,10 @@ The write is rejected unless the mount ends up with at least one usable context:
 Other rules:
 
 - `cloudflare_account_id` must be 32 lowercase hex characters, or the write fails with `account_id must be a 32-character hex Cloudflare account ID`.
-- `ttl` greater than `max_ttl` fails with `ttl cannot exceed max_ttl`.
-- `ttl` and `max_ttl` take their defaults when the config is first created, or when set to `0` (`1h` and `24h`). A later write changes only the fields you send.
+- Omitted `ttl` and `max_ttl` take their defaults on creation. Setting either to `0` resets it to its default (`1h` or `24h`) before validation. A later write changes only the fields you send.
+- If the resulting `ttl` exceeds `max_ttl`, the write fails with `ttl cannot exceed max_ttl` and the stored configuration is unchanged.
+
+After an upgrade, a configuration saved with a zero duration may read back with `ttl` greater than `max_ttl` because zero reads as the default. An unrelated config update then fails with `ttl cannot exceed max_ttl`. Read `cloudflare/config` and lower `ttl` or raise `max_ttl` in the update so that `ttl` does not exceed `max_ttl`.
 
 ### Restrict mintable permission groups
 
@@ -139,10 +141,11 @@ In OAuth mode the `account` context has no parent token, so `token_type=account`
 
 ### Recovering from an interrupted rotation
 
-If OpenBao stops after Cloudflare has rolled the value and before storage holds the new one, the stored token no longer works and Cloudflare does not show the new value again. The recovery entry lets the plugin detect this. Once the entry is at least five minutes old, and on every later rollback pass, the plugin checks whether the stored token still authenticates:
+If OpenBao stops after Cloudflare has rolled the value and before storage holds the new one, the stored token no longer works and Cloudflare does not show the new value again. The recovery entry lets the plugin detect this. Once the entry is at least five minutes old, the plugin processes it on each rollback pass:
 
-- If it does, the rotation either completed or never reached Cloudflare, and the entry is removed.
+- If the stored token authenticates, the rotation either completed or never reached Cloudflare, and the entry is removed.
 - If Cloudflare answers HTTP 401, the plugin keeps the entry and logs a `CRITICAL` error on every pass until you fix it.
-- If you switch `cloudflare_account_id` or remove the context's credentials, an old account-scoped entry is removed on the next pass.
+- If you switch `cloudflare_account_id`, an account-scoped entry that records the old account is removed without checking Cloudflare. An older entry without an account ID is checked against the current account instead. A user-scoped entry is still checked against the user token after an account switch.
+- If you remove the configuration or the context's credentials, its entry is removed on the next pass.
 
 To fix it, create a new top-level parent token in the Cloudflare dashboard and write it to `cloudflare/config`. If the roll call itself fails with an unknown outcome, the error says so and the entry is kept for the same check.
