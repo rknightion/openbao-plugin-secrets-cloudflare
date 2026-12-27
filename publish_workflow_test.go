@@ -15,16 +15,25 @@ type publishWorkflowStep struct {
 	cond string
 	uses string
 	run  string
+	env  map[string]string
+	with map[string]string
 }
 
 func parsePublishJobSteps(t *testing.T, content string) []publishWorkflowStep {
 	t.Helper()
+	return parseWorkflowJobSteps(t, content, "publish")
+}
+
+func parseWorkflowJobSteps(t *testing.T, content, jobName string) []publishWorkflowStep {
+	t.Helper()
 
 	lines := strings.Split(content, "\n")
-	inPublish := false
+	inJob := false
 	inSteps := false
 	inRun := false
 	runIndent := 0
+	section := ""
+	targetHeader := jobName + ":"
 
 	var steps []publishWorkflowStep
 	var current *publishWorkflowStep
@@ -36,15 +45,16 @@ func parsePublishJobSteps(t *testing.T, content string) []publishWorkflowStep {
 		}
 		inRun = false
 		runIndent = 0
+		section = ""
 	}
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		indent := len(line) - len(strings.TrimLeft(line, " "))
 
-		if !inPublish {
-			if indent == 2 && trimmed == "publish:" {
-				inPublish = true
+		if !inJob {
+			if indent == 2 && trimmed == targetHeader {
+				inJob = true
 			}
 			continue
 		}
@@ -74,7 +84,10 @@ func parsePublishJobSteps(t *testing.T, content string) []publishWorkflowStep {
 
 		if indent == 6 && strings.HasPrefix(trimmed, "- ") {
 			flush()
-			current = &publishWorkflowStep{}
+			current = &publishWorkflowStep{
+				env:  make(map[string]string),
+				with: make(map[string]string),
+			}
 			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
 			assignPublishStepField(current, rest)
 			continue
@@ -85,12 +98,32 @@ func parsePublishJobSteps(t *testing.T, content string) []publishWorkflowStep {
 		}
 
 		if indent == 8 {
-			if trimmed == "run: |" {
+			section = ""
+			switch trimmed {
+			case "run: |":
 				inRun = true
 				runIndent = 10
-				continue
+			case "env:":
+				section = "env"
+			case "with:":
+				section = "with"
+			default:
+				assignPublishStepField(current, trimmed)
 			}
-			assignPublishStepField(current, trimmed)
+			continue
+		}
+
+		if indent == 10 && section != "" {
+			if k, v, ok := strings.Cut(trimmed, ":"); ok {
+				k = strings.TrimSpace(k)
+				v = strings.TrimSpace(v)
+				switch section {
+				case "env":
+					current.env[k] = v
+				case "with":
+					current.with[k] = v
+				}
+			}
 		}
 	}
 
@@ -490,6 +523,249 @@ func TestPublishWorkflowOverwriteGuard(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPublishWorkflowBuildTagAndCommitCheck(t *testing.T) {
+	t.Parallel()
+
+	raw, err := os.ReadFile(filepath.Join(".github", "workflows", "publish.yml"))
+	if err != nil {
+		t.Fatalf("read publish.yml: %v", err)
+	}
+	steps := parseWorkflowJobSteps(t, string(raw), "build")
+	if len(steps) == 0 {
+		t.Fatal("publish.yml has no steps in build job")
+	}
+
+	tagIdx, tagStep, ok := findPublishStep(steps, "Resolve tag")
+	if !ok {
+		t.Fatal("build job missing 'Resolve tag' step")
+	}
+	if tagStep.id != "tag" {
+		t.Fatalf("Resolve tag step id = %q, want %q", tagStep.id, "tag")
+	}
+
+	checkoutIdx := -1
+	var checkoutStep publishWorkflowStep
+	for i, s := range steps {
+		if strings.HasPrefix(s.uses, "actions/checkout@") {
+			checkoutIdx = i
+			checkoutStep = s
+			break
+		}
+	}
+	if checkoutIdx <= tagIdx {
+		t.Fatalf("checkout step (index %d) must run after Resolve tag (index %d)", checkoutIdx, tagIdx)
+	}
+	const wantRef = "refs/tags/${{ steps.tag.outputs.tag }}"
+	if checkoutStep.with["ref"] != wantRef {
+		t.Fatalf("build checkout ref = %q, want %q", checkoutStep.with["ref"], wantRef)
+	}
+	if checkoutStep.with["persist-credentials"] != "false" {
+		t.Fatalf("build checkout persist-credentials = %q, want %q", checkoutStep.with["persist-credentials"], "false")
+	}
+
+	metaIdx, metaStep, ok := findPublishStep(steps, "Resolve build metadata")
+	if !ok {
+		t.Fatal("build job missing 'Resolve build metadata' step")
+	}
+	if metaStep.id != "meta" {
+		t.Fatalf("Resolve build metadata step id = %q, want %q", metaStep.id, "meta")
+	}
+	buildIdx, _, ok := findPublishStep(steps, "Build binaries")
+	if !ok {
+		t.Fatal("build job missing 'Build binaries' step")
+	}
+	if metaIdx <= checkoutIdx || metaIdx >= buildIdx {
+		t.Fatalf("Resolve build metadata (index %d) must run after checkout (%d) and before Build binaries (%d)", metaIdx, checkoutIdx, buildIdx)
+	}
+	if metaStep.env["EVENT_NAME"] != "${{ github.event_name }}" {
+		t.Fatalf("Resolve build metadata EVENT_NAME = %q, want %q", metaStep.env["EVENT_NAME"], "${{ github.event_name }}")
+	}
+	if metaStep.env["EVENT_SHA"] != "${{ github.sha }}" {
+		t.Fatalf("Resolve build metadata EVENT_SHA = %q, want %q", metaStep.env["EVENT_SHA"], "${{ github.sha }}")
+	}
+
+	t.Run("tag validation", func(t *testing.T) {
+		t.Parallel()
+
+		tagCases := []struct {
+			name    string
+			tag     string
+			wantErr bool
+		}{
+			{name: "stable semver", tag: "v0.5.0"},
+			{name: "multi-digit stable semver", tag: "v12.34.56"},
+			{name: "release candidate", tag: "v0.5.0-rc.1"},
+			{name: "multi-digit release candidate", tag: "v0.1.7-rc.12"},
+			{name: "empty tag", tag: "", wantErr: true},
+			{name: "missing v prefix", tag: "0.5.0", wantErr: true},
+			{name: "trailing newline", tag: "v0.5.0\n", wantErr: true},
+			{name: "embedded newline", tag: "v0.5.0\nv0.5.1", wantErr: true},
+			{name: "carriage return", tag: "v0.5.0\r", wantErr: true},
+			{name: "arbitrary prerelease suffix", tag: "v0.5.0-alpha.1", wantErr: true},
+			{name: "dot traversal suffix", tag: "v0.5.0..", wantErr: true},
+			{name: "qualified ref input", tag: "refs/tags/v0.5.0", wantErr: true},
+			{name: "incomplete rc suffix", tag: "v0.5.0-rc.", wantErr: true},
+			{name: "extra rc segment", tag: "v0.5.0-rc.1.2", wantErr: true},
+		}
+
+		for _, tc := range tagCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				tmp := t.TempDir()
+				ghOutput := filepath.Join(tmp, "github_output")
+				if err := os.WriteFile(ghOutput, nil, 0o600); err != nil {
+					t.Fatalf("touch github_output: %v", err)
+				}
+				cmd := exec.CommandContext(t.Context(), "bash", "-c", tagStep.run)
+				cmd.Dir = tmp
+				cmd.Env = append(os.Environ(),
+					"GITHUB_OUTPUT="+ghOutput,
+					"RELEASE_TAG="+tc.tag,
+				)
+				out, err := cmd.CombinedOutput()
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("expected Resolve tag to reject %q, but it succeeded:\n%s", tc.tag, out)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Resolve tag rejected valid tag %q: %v\n%s", tc.tag, err, out)
+				}
+				got := parseGitHubOutput(t, ghOutput)
+				if got["tag"] != tc.tag {
+					t.Fatalf("tag output = %q, want %q", got["tag"], tc.tag)
+				}
+			})
+		}
+	})
+
+	t.Run("release commit check", func(t *testing.T) {
+		t.Parallel()
+
+		repoDir := t.TempDir()
+		runGit := func(args ...string) string {
+			t.Helper()
+			fullArgs := append([]string{
+				"-c", "commit.gpgsign=false",
+				"-c", "tag.gpgsign=false",
+				"-c", "user.name=Test",
+				"-c", "user.email=test@example.com",
+			}, args...)
+			cmd := exec.CommandContext(t.Context(), "git", fullArgs...)
+			cmd.Dir = repoDir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		runGit("init")
+		if err := os.WriteFile(filepath.Join(repoDir, "file.txt"), []byte("one\n"), 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+		runGit("add", "file.txt")
+		runGit("commit", "-m", "first")
+		commitA := runGit("rev-parse", "HEAD")
+
+		if err := os.WriteFile(filepath.Join(repoDir, "file.txt"), []byte("two\n"), 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+		runGit("add", "file.txt")
+		runGit("commit", "-m", "second")
+		commitB := runGit("rev-parse", "HEAD")
+
+		runGit("checkout", "--detach", commitA)
+
+		commitCases := []struct {
+			name        string
+			eventName   string
+			eventSHA    string
+			releaseTag  string
+			wantErr     bool
+			wantVersion string
+		}{
+			{
+				name:        "release event matching HEAD succeeds",
+				eventName:   "release",
+				eventSHA:    commitA,
+				releaseTag:  "v0.5.0",
+				wantVersion: "0.5.0",
+			},
+			{
+				name:       "release event with differing SHA fails",
+				eventName:  "release",
+				eventSHA:   commitB,
+				releaseTag: "v0.5.0",
+				wantErr:    true,
+			},
+			{
+				name:       "release event with empty SHA fails",
+				eventName:  "release",
+				eventSHA:   "",
+				releaseTag: "v0.5.0",
+				wantErr:    true,
+			},
+			{
+				name:        "workflow_dispatch allows differing event SHA",
+				eventName:   "workflow_dispatch",
+				eventSHA:    commitB,
+				releaseTag:  "v0.5.0",
+				wantVersion: "0.5.0",
+			},
+			{
+				name:        "workflow_run caller allows differing event SHA for RC tag",
+				eventName:   "workflow_run",
+				eventSHA:    commitB,
+				releaseTag:  "v0.5.0-rc.1",
+				wantVersion: "0.5.0-rc.1",
+			},
+		}
+
+		for _, tc := range commitCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				ghOutput := filepath.Join(t.TempDir(), "github_output")
+				if err := os.WriteFile(ghOutput, nil, 0o600); err != nil {
+					t.Fatalf("touch github_output: %v", err)
+				}
+				cmd := exec.CommandContext(t.Context(), "bash", "-c", metaStep.run)
+				cmd.Dir = repoDir
+				cmd.Env = append(os.Environ(),
+					"GITHUB_OUTPUT="+ghOutput,
+					"RELEASE_TAG="+tc.releaseTag,
+					"EVENT_NAME="+tc.eventName,
+					"EVENT_SHA="+tc.eventSHA,
+				)
+				out, err := cmd.CombinedOutput()
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("expected Resolve build metadata to fail, but it succeeded:\n%s", out)
+					}
+					got := parseGitHubOutput(t, ghOutput)
+					if len(got) != 0 {
+						t.Fatalf("expected empty GITHUB_OUTPUT on failure, got %v", got)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Resolve build metadata failed unexpectedly: %v\n%s", err, out)
+				}
+				got := parseGitHubOutput(t, ghOutput)
+				if got["commit"] != commitA {
+					t.Fatalf("commit output = %q, want %q", got["commit"], commitA)
+				}
+				if got["version"] != tc.wantVersion {
+					t.Fatalf("version output = %q, want %q", got["version"], tc.wantVersion)
+				}
+			})
+		}
+	})
 }
 
 func matchingAssetMap(names []string) map[string]string {
