@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.7](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.6...v0.1.7) (2026-12-27)
+
+
+### Features
+
+* support narrower resource selection on a request ([#171](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/171)) ([33be2ce](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/33be2ce8ccb643d46fbdf3cee502339ed3d1b3d3))
+* validate read options and improve token attribution and status reporting ([#168](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/168)) ([5b5495a](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/5b5495ac749b75499d444e4ac2ebf801f0ec2cc2))
+
+
+### Bug Fixes
+
+* **config:** normalize zero TTL defaults on write and reap stale-account rotation WAL ([#176](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/176)) ([7d0b9b0](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/7d0b9b0a8381686493185fbaaa9621b3d05d0f27))
+* **release:** guard publish workflow against overwriting existing tags and assets ([#179](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/179)) ([b618a41](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/b618a416d3b34e9b4a955db74538ade6d32aff11))
+
 ## [0.1.6](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.5...v0.1.6) (2026-12-24)
 
 
