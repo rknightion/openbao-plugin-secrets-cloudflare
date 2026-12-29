@@ -1553,17 +1553,22 @@ func TestCredsResources(t *testing.T) {
 	mustWrite(t, ctx, b, storage, "config", map[string]any{"cloudflare_account_id": testAccountID, "cloudflare_api_token": "parent"})
 	mustWrite(t, ctx, b, storage, "role/zones", map[string]any{"policies": full})
 	for _, tc := range []struct {
-		name string
-		op   logical.Operation
-		data map[string]any
-		want string
+		name    string
+		op      logical.Operation
+		data    map[string]any
+		want    string
+		wantErr string
 	}{
-		{"one zone", logical.ReadOperation, map[string]any{"resources": one}, `[` + first + `,` + deny + `]`},
-		{"both zones", logical.UpdateOperation, map[string]any{"resources": []any{one, two}}, full},
-		{"omitted", logical.ReadOperation, nil, full},
-		{"unknown alongside known", logical.ReadOperation, map[string]any{"resources": one + ",unknown"}, ""},
-		{"deny only key", logical.UpdateOperation, map[string]any{"resources": denied}, ""},
-		{"empty", logical.UpdateOperation, map[string]any{"resources": []any{}}, ""},
+		{"one zone", logical.ReadOperation, map[string]any{"resources": one}, `[` + first + `,` + deny + `]`, ""},
+		{"both zones", logical.UpdateOperation, map[string]any{"resources": []any{one, two}}, full, ""},
+		{"omitted", logical.ReadOperation, nil, full, ""},
+		{"unknown alongside known", logical.ReadOperation, map[string]any{"resources": one + ",unknown"}, "", ""},
+		{"deny only key", logical.UpdateOperation, map[string]any{"resources": denied}, "", ""},
+		{"empty", logical.UpdateOperation, map[string]any{"resources": []any{}}, "", ""},
+		{"unmatched keys quoted and sorted", logical.UpdateOperation, map[string]any{"resources": []any{one, `z"missing`, " " + two}}, "",
+			`resources do not match keys in a role allow policy: " ` + two + `", "z\"missing"`},
+		{"unsupported input type", logical.UpdateOperation, map[string]any{"resources": true}, "", "resources must be a comma-separated string or an array of strings"},
+		{"unsupported array entry type", logical.UpdateOperation, map[string]any{"resources": []any{one, false}}, "", "resources entries must be strings"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := creates.Load()
@@ -1572,6 +1577,9 @@ func TestCredsResources(t *testing.T) {
 				var coded logical.HTTPCodedError
 				if !errors.As(err, &coded) || coded.Code() != http.StatusBadRequest || creates.Load() != before {
 					t.Fatalf("want 400 without create, got err=%v resp=%v creates=%d", err, resp, creates.Load()-before)
+				}
+				if tc.wantErr != "" && err.Error() != tc.wantErr {
+					t.Fatalf("resource error = %q, want %q", err.Error(), tc.wantErr)
 				}
 				return
 			}
