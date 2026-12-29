@@ -276,6 +276,12 @@ func normalizeConfigDuration(seconds int, fallback time.Duration) time.Duration 
 }
 
 func mergeAndValidateConfig(existing *cloudflareConfig, createOperation bool, d *framework.FieldData) (*cloudflareConfig, *logical.Response, error) {
+	for _, field := range []string{"cloudflare_api_token", "cloudflare_user_api_token", "oauth_client_secret"} {
+		if value, ok := d.GetOk(field); ok && value == redactedToken {
+			return nil, logical.ErrorResponse("%s cannot be the redacted placeholder; omit the field to keep the stored value", field), nil
+		}
+	}
+
 	var config *cloudflareConfig
 	if existing == nil {
 		if !createOperation {
