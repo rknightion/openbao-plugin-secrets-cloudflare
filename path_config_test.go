@@ -1,6 +1,7 @@
 package cloudflaresecrets
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -119,6 +120,91 @@ func TestConfigReadMasksBothTokens(t *testing.T) {
 		if v != redactedToken {
 			t.Fatalf("%s not fully masked: %q", field, v)
 		}
+	}
+}
+
+func TestConfigRejectsRedactedSecretWrites(t *testing.T) {
+	const refreshToken = "fixture-refresh-token"
+	for _, field := range []string{"cloudflare_api_token", "cloudflare_user_api_token", "oauth_client_secret"} {
+		t.Run(field, func(t *testing.T) {
+			ctx := context.Background()
+			b, storage := newTestBackend(t)
+			initial := map[string]any{"cloudflare_account_id": testAccountID, "cloudflare_api_token": "fixture-account-token"}
+			clearData := map[string]any{field: ""}
+			switch field {
+			case "cloudflare_api_token":
+				clearData["cloudflare_account_id"] = ""
+			case "oauth_client_secret":
+				initial = oauthConfigData()
+				clearData["oauth_client_id"] = ""
+				clearData["cloudflare_account_id"] = ""
+			}
+			initial["cloudflare_user_api_token"] = "fixture-user-token"
+			mustWrite(t, ctx, b, storage, "config", initial)
+			if field == "oauth_client_secret" {
+				if err := putOAuthGrant(ctx, storage, &oauthGrant{RefreshToken: refreshToken}); err != nil {
+					t.Fatalf("seed OAuth grant: %v", err)
+				}
+			}
+
+			read, err := b.HandleRequest(ctx, &logical.Request{Operation: logical.ReadOperation, Path: "config", Storage: storage})
+			if err != nil || read == nil || read.Data[field] != "***redacted***" {
+				t.Fatalf("config read did not return the marker for %s: %v", field, err)
+			}
+			storedConfig := func() *logical.StorageEntry {
+				t.Helper()
+				entry, err := storage.Get(ctx, "config")
+				if err != nil || entry == nil {
+					t.Fatalf("read stored config: %v", err)
+				}
+				return entry
+			}
+			update := func(data map[string]any) *logical.Response {
+				t.Helper()
+				resp, err := b.HandleRequest(ctx, &logical.Request{Operation: logical.UpdateOperation, Path: "config", Storage: storage, Data: data})
+				if err != nil {
+					t.Fatalf("update config: %v", err)
+				}
+				return resp
+			}
+			before := storedConfig()
+			rejected := map[string]any{field: read.Data[field], "ttl": 120}
+			if field == "oauth_client_secret" {
+				// A client ID change would invalidate the grant if accepted.
+				rejected["oauth_client_id"] = "fixture-replacement-client"
+			}
+			if resp := update(rejected); resp == nil || !resp.IsError() {
+				t.Fatal("config accepted the redacted placeholder")
+			} else if !strings.Contains(resp.Error().Error(), field) {
+				t.Fatalf("config error did not name the field: %v", resp.Error())
+			}
+			if !bytes.Equal(storedConfig().Value, before.Value) {
+				t.Fatal("rejected config update changed the stored config")
+			}
+			if field == "oauth_client_secret" && storedRefreshToken(t, storage) != refreshToken {
+				t.Fatal("rejected config update changed the stored OAuth grant")
+			}
+
+			assertStoredSecret := func(want string) {
+				t.Helper()
+				var data map[string]any
+				if err := storedConfig().DecodeJSON(&data); err != nil {
+					t.Fatalf("decode stored config: %v", err)
+				}
+				got, _ := data[field].(string)
+				if got != want {
+					t.Fatalf("unexpected stored value for %s", field)
+				}
+			}
+			if resp := update(map[string]any{"ttl": 120}); resp != nil && resp.IsError() {
+				t.Fatalf("update omitting %s: %v", field, resp.Error())
+			}
+			assertStoredSecret(initial[field].(string))
+			if resp := update(clearData); resp != nil && resp.IsError() {
+				t.Fatalf("update clearing %s: %v", field, resp.Error())
+			}
+			assertStoredSecret("")
+		})
 	}
 }
 
