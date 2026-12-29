@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.8](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.7...v0.1.8) (2026-12-29)
+
+
+### Bug Fixes
+
+* distinguish confirmed provider refusals from uncertain rotation results ([#212](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/212)) ([8e48ec4](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/8e48ec4748aaa52cd46939e3e841a05c8d65c750))
+* reject redacted configuration writes and align role validation ([#215](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/215)) ([210a2ad](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/210a2ad751f71b9f940c76db7dc958bfefb82606))
+
 ## [0.1.7](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.6...v0.1.7) (2026-12-27)
 
 
