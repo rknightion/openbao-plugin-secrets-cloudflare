@@ -64,7 +64,7 @@ func (b *cloudflareBackend) pathPermissionGroupsRead(ctx context.Context, req *l
 
 	groups, err := b.newClient(parentToken).listPermissionGroupSummaries(ctx, scope)
 	if err != nil {
-		return nil, fmt.Errorf("error listing cloudflare permission groups: %w", err)
+		return nil, mintUpstreamError(ctx, fmt.Errorf("error listing cloudflare permission groups: %w", err))
 	}
 
 	nameFilter := strings.ToLower(d.Get("name").(string))
