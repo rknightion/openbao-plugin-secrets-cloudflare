@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -304,7 +305,7 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 	if role.R2S3Credentials {
 		resp.Data["r2_access_key_id"] = token.ID
 		resp.Data["r2_secret_access_key"] = r2SecretAccessKey(token.Value)
-		r2AccountID := scope.AccountID
+		r2AccountID := role.AccountID
 		if r2AccountID == "" {
 			r2AccountID = config.AccountID
 		}
@@ -424,9 +425,14 @@ func selectResources(policies []policy, raw any) ([]policy, error) {
 		keys = v
 	case []any:
 		for _, item := range v {
-			key, _ := item.(string)
+			key, ok := item.(string)
+			if !ok {
+				return nil, logical.CodedError(http.StatusBadRequest, "resources entries must be strings")
+			}
 			keys = append(keys, key)
 		}
+	default:
+		return nil, logical.CodedError(http.StatusBadRequest, "resources must be a comma-separated string or an array of strings")
 	}
 	if len(keys) == 0 {
 		return nil, logical.CodedError(http.StatusBadRequest, "resources must contain at least one key")
@@ -464,10 +470,18 @@ func selectResources(policies []policy, raw any) ([]policy, error) {
 		}
 		selected = append(selected, p)
 	}
-	for _, found := range matched {
+	var unmatched []string
+	for key, found := range matched {
 		if !found {
-			return nil, logical.CodedError(http.StatusBadRequest, "each resource must match a key in a role allow policy")
+			unmatched = append(unmatched, key)
 		}
+	}
+	if len(unmatched) > 0 {
+		slices.Sort(unmatched)
+		for i, key := range unmatched {
+			unmatched[i] = fmt.Sprintf("%q", key)
+		}
+		return nil, logical.CodedError(http.StatusBadRequest, "resources do not match keys in a role allow policy: %s", strings.Join(unmatched, ", "))
 	}
 	return selected, nil
 }

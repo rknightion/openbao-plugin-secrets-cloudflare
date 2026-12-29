@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -30,12 +31,16 @@ func TestCredsR2CredentialsOptIn(t *testing.T) {
 	const tokID = "cafebabecafebabecafebabecafebabe"
 	const tokValue = "v1.0-the-minted-token-value"
 
+	var userCreates atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens") {
 			writeTokenCountEnvelope(w, 0)
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") {
+			if r.URL.Path == "/user/tokens" {
+				userCreates.Add(1)
+			}
 			writeEnvelope(w, http.StatusOK,
 				`{"success":true,"result":{"id":"`+tokID+`","value":"`+tokValue+`","name":"vault-r2-1"}}`)
 			return
@@ -49,8 +54,9 @@ func TestCredsR2CredentialsOptIn(t *testing.T) {
 	ctx := context.Background()
 
 	mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
-		"cloudflare_account_id": testAccountID,
-		"cloudflare_api_token":  "parent",
+		"cloudflare_account_id":     testAccountID,
+		"cloudflare_api_token":      "parent",
+		"cloudflare_user_api_token": "fixture-user-parent",
 	})
 
 	// Permission group referenced by ID so no live-catalog round-trip is needed.
@@ -89,6 +95,23 @@ func TestCredsR2CredentialsOptIn(t *testing.T) {
 			t.Fatalf("non-R2 role unexpectedly returned %q", k)
 		}
 	}
+
+	t.Run("user_role_account_override", func(t *testing.T) {
+		const roleAccountID = "fedcba9876543210fedcba9876543210"
+		mustWrite(t, ctx, b, storage, "role/user-r2", map[string]any{
+			"token_type":        tokenTypeUser,
+			"account_id":        roleAccountID,
+			"policies":          `[{"permission_groups":[{"id":"fixture-r2-group"}],"resources":{"com.cloudflare.api.account.` + roleAccountID + `":"*"}}]`,
+			"r2_s3_credentials": true,
+		})
+		resp := mustCreds(t, ctx, b, storage, "user-r2")
+		if got := userCreates.Load(); got != 1 {
+			t.Fatalf("user-context token creates = %d, want 1", got)
+		}
+		if want := "https://" + roleAccountID + ".r2.cloudflarestorage.com"; resp.Data["r2_endpoint"] != want {
+			t.Fatalf("user role r2_endpoint = %v, want %s", resp.Data["r2_endpoint"], want)
+		}
+	})
 }
 
 func mustCreds(t *testing.T, ctx context.Context, b logical.Backend, s logical.Storage, role string) *logical.Response {

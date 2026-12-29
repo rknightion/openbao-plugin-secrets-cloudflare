@@ -56,7 +56,7 @@ func pathRole(b *cloudflareBackend) []*framework.Path {
 				},
 				"account_id": {
 					Type:        framework.TypeString,
-					Description: "Account ID for account-owned tokens. Defaults to the backend config's cloudflare_account_id.",
+					Description: "Account ID for account-owned tokens and for the R2 endpoint in either token context. Defaults to the backend config's cloudflare_account_id.",
 				},
 				"policies": {
 					Type:        framework.TypeString,
@@ -172,6 +172,12 @@ func (b *cloudflareBackend) pathRolesWrite(ctx context.Context, req *logical.Req
 		policies, err := parsePolicies(v.(string))
 		if err != nil {
 			return logical.ErrorResponse("invalid policies: %s", err), nil
+		}
+		for _, p := range policies {
+			for i := range p.PermissionGroups {
+				group := &p.PermissionGroups[i]
+				group.ID = strings.TrimSpace(group.ID)
+			}
 		}
 		// Re-marshal the validated policies so storage holds canonical JSON.
 		canonical, err := json.Marshal(policies)

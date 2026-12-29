@@ -127,7 +127,7 @@ func pathConfig(b *cloudflareBackend) *framework.Path {
 		Fields: map[string]*framework.FieldSchema{
 			"cloudflare_account_id": {
 				Type:        framework.TypeString,
-				Description: "Cloudflare account ID that owns account-context tokens. Required together with cloudflare_api_token.",
+				Description: "Cloudflare account ID that owns account-context tokens. Required together with cloudflare_api_token or the OAuth mode settings.",
 				DisplayAttrs: &framework.DisplayAttributes{
 					Name: "Cloudflare Account ID",
 				},
@@ -276,6 +276,12 @@ func normalizeConfigDuration(seconds int, fallback time.Duration) time.Duration 
 }
 
 func mergeAndValidateConfig(existing *cloudflareConfig, createOperation bool, d *framework.FieldData) (*cloudflareConfig, *logical.Response, error) {
+	for _, field := range []string{"cloudflare_api_token", "cloudflare_user_api_token", "oauth_client_secret"} {
+		if value, ok := d.GetOk(field); ok && value == redactedToken {
+			return nil, logical.ErrorResponse("%s cannot be the redacted placeholder; omit the field to keep the stored value", field), nil
+		}
+	}
+
 	var config *cloudflareConfig
 	if existing == nil {
 		if !createOperation {

@@ -110,6 +110,8 @@ bao read cloudflare/config
 
 A configured token or client secret reads back as `***redacted***`, with no hint of its length or content. An unset one reads back as an empty string. `ttl` and `max_ttl` read back as seconds. The configuration is stored in seal-wrapped storage.
 
+Omit `cloudflare_api_token`, `cloudflare_user_api_token` or `oauth_client_secret` from an update to keep its stored value. Writing back `***redacted***` in any of these fields is rejected without changing the configuration or OAuth grant. To clear a secret, send an empty string and adjust the other fields as needed to leave at least one usable context. For example, clearing `oauth_client_secret` also requires turning off OAuth mode by setting `oauth_client_id` to `""`.
+
 ## Delete the configuration
 
 ```sh
