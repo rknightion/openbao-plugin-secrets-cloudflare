@@ -10,7 +10,7 @@ This page covers getting the plugin onto an OpenBao server, registering it and e
 
 ## Requirements
 
-- OpenBao 2.7 or later. The plugin is built against the OpenBao SDK v2.7.1, and its integration suite runs against OpenBao 2.7.3. Earlier releases are untested.
+- OpenBao 2.7 or later. The plugin is built against the OpenBao SDK v2.7.1, and its integration suite runs against OpenBao 2.7.4. Earlier releases are untested.
 - A `linux/amd64` or `linux/arm64` host. Releases publish no other platforms.
 - A Cloudflare credential for the plugin: a parent API token, or an OAuth client. See [Configuration](configuration.md) and [OAuth mode](oauth-mode.md).
 
