@@ -110,10 +110,11 @@ func newCloudflareClient(apiToken string) *cloudflareClient {
 // messages. cause is restricted to context cancellation sentinels so
 // errors.Is continues to work without retaining a destination-bearing error.
 type cfError struct {
-	Operation  string
-	StatusCode int
-	Code       int
-	cause      error
+	Operation      string
+	StatusCode     int
+	Code           int
+	parsedResponse bool // The failure came from a decoded response, not reading or parsing it.
+	cause          error
 }
 
 func (e *cfError) Error() string {
@@ -139,9 +140,10 @@ func (e *cfError) Unwrap() error {
 
 func newCFError(operation string, statusCode, code int, err error) *cfError {
 	apiErr := &cfError{
-		Operation:  operation,
-		StatusCode: statusCode,
-		Code:       code,
+		Operation:      operation,
+		StatusCode:     statusCode,
+		Code:           code,
+		parsedResponse: statusCode != 0 && err == nil,
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -164,13 +166,26 @@ func (e *cfError) isRateLimited() bool {
 	return e.StatusCode == http.StatusTooManyRequests
 }
 
+// isRollRefusal reports whether a decoded response confirms the roll did not happen.
+func (e *cfError) isRollRefusal() bool {
+	if !e.parsedResponse {
+		return false
+	}
+	switch e.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
+}
+
 // idempotent reports whether a request method is safe to retry after a
 // transient failure without risking a duplicate side effect. POST is excluded
 // because a lost response could hide a token that was actually created, and
 // PUT is excluded because our only PUT (rolling a token's value) generates a
 // new secret on every call: retrying an ambiguous failure could invalidate a
-// value that was already rolled and returned. 429 responses are still retried
-// for every method, since a rate-limited request was not processed.
+// value that was already rolled and returned. A decoded HTTP 429 is safe to
+// retry even for a roll because a rate-limited request was not processed.
 func idempotent(method string) bool {
 	switch method {
 	case http.MethodGet, http.MethodDelete, http.MethodHead:
@@ -346,8 +361,8 @@ func (c *cloudflareClient) doWithResultInfo(ctx context.Context, method, path st
 
 		// status == 0 indicates a transport error (no HTTP response).
 		transient := res.status == 0 || res.status == http.StatusTooManyRequests || res.status >= 500
-		allowRetry := res.status == http.StatusTooManyRequests || idempotent(method)
-		if !transient || !allowRetry || attempt >= maxRetries {
+		rateLimitRetry := res.status == http.StatusTooManyRequests && (method != http.MethodPut || err.isRollRefusal())
+		if !transient || (!rateLimitRetry && !idempotent(method)) || attempt >= maxRetries {
 			return nil, lastErr
 		}
 
@@ -384,7 +399,7 @@ func (c *cloudflareClient) doWithResultInfo(ctx context.Context, method, path st
 // doOnce performs a single HTTP attempt. It returns the attempt metadata
 // (HTTP status code, Retry-After parse result, and result_info on success) and
 // any error. On success it unmarshals the result into out.
-func (c *cloudflareClient) doOnce(ctx context.Context, method, reqURL string, bodyBytes []byte, out interface{}) (attemptResult, error) {
+func (c *cloudflareClient) doOnce(ctx context.Context, method, reqURL string, bodyBytes []byte, out interface{}) (attemptResult, *cfError) {
 	var reqBody io.Reader
 	if bodyBytes != nil {
 		reqBody = bytes.NewReader(bodyBytes)
@@ -517,6 +532,9 @@ func (c *cloudflareClient) rollToken(ctx context.Context, scope tokenScope, toke
 	var newValue string
 	if err := c.do(ctx, http.MethodPut, base+"/tokens/"+url.PathEscape(tokenID)+"/value", struct{}{}, &newValue); err != nil {
 		return "", err
+	}
+	if newValue == "" {
+		return "", errors.New("cloudflare returned an empty value when rolling the parent token")
 	}
 	return newValue, nil
 }
