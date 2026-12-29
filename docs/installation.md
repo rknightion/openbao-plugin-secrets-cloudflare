@@ -176,6 +176,13 @@ bao plugin reload -mounts=cloudflare/
 
 Verify the active version with `bao read cloudflare/info`.
 
+!!! warning "Rolling back from `v0.1.7` to `v0.1.6` stops narrowing token scope per request"
+    - A read of `creds/<role>` with `resources` succeeds with an ignored-parameter warning and still mints a token with the role's full resource scope.
+    - A write to `creds/<role>` with `resources` fails with HTTP 400 (`unknown field: resources`).
+    - `v0.1.6` does not honour `include_caller_in_token_name`. A successful write to `config` drops the stored setting, and a write that sets it explicitly fails with HTTP 400.
+
+Before rolling back to `v0.1.6`, pause callers that depend on `resources` to narrow token scope and review automation that writes to `config`.
+
 !!! warning "Rolling back to `v0.1.5` stops enforcing `allowed_permission_groups`"
     `v0.1.5` does not implement or enforce `allowed_permission_groups`. If a mount uses
     `allowed_permission_groups` in `v0.1.6` or later and you roll back to `v0.1.5`, token mints

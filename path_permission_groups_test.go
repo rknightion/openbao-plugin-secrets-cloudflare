@@ -362,39 +362,56 @@ func TestPermissionGroups_ErrorsAndValidation(t *testing.T) {
 			privateHost  = "internal-proxy.example"
 			upstreamText = "upstream diagnostic text that must never leak"
 		)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeEnvelope(w, http.StatusBadRequest, fmt.Sprintf(
-				`{"success":false,"errors":[{"code":7003,"message":"%s from https://%s/accounts/%s token %s"}]}`,
-				upstreamText, privateHost, testAccountID, parentToken,
-			))
-		}))
-		defer srv.Close()
+		for _, tc := range []struct {
+			name       string
+			upstream   int
+			wantStatus int
+		}{
+			{"bad_request", http.StatusBadRequest, http.StatusBadGateway},
+			{"rate_limited", http.StatusTooManyRequests, http.StatusTooManyRequests},
+			{"unavailable", http.StatusServiceUnavailable, http.StatusBadGateway},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tc.upstream == http.StatusTooManyRequests {
+						w.Header().Set("Retry-After", "300")
+					}
+					writeEnvelope(w, tc.upstream, fmt.Sprintf(
+						`{"success":false,"errors":[{"code":7003,"message":"%s from https://%s/accounts/%s token %s"}]}`,
+						upstreamText, privateHost, testAccountID, parentToken,
+					))
+				}))
+				t.Cleanup(srv.Close)
 
-		b, storage := newTestBackendWithAPI(t, srv.URL)
-		mustWrite(t, ctx, b, storage, "config", map[string]any{
-			"cloudflare_account_id": testAccountID,
-			"cloudflare_api_token":  parentToken,
-		})
+				b, storage := newTestBackendWithAPI(t, srv.URL)
+				mustWrite(t, ctx, b, storage, "config", map[string]any{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  parentToken,
+				})
 
-		resp, err := b.HandleRequest(ctx, &logical.Request{
-			Operation: logical.ReadOperation,
-			Path:      "permission-groups",
-			Storage:   storage,
-		})
-		if resp != nil {
-			t.Fatalf("expected nil response on error, got %#v", resp)
-		}
-		if err == nil {
-			t.Fatal("expected error")
-		}
-		got := err.Error()
-		for _, forbidden := range []string{upstreamText, privateHost, testAccountID, parentToken} {
-			if strings.Contains(strings.ToLower(got), strings.ToLower(forbidden)) {
-				t.Fatalf("error leaked %q: %q", forbidden, got)
-			}
-		}
-		if !strings.Contains(got, "status 400") || !strings.Contains(got, "code 7003") {
-			t.Fatalf("error %q missing safe status/code metadata", got)
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.ReadOperation,
+					Path:      "permission-groups",
+					Storage:   storage,
+				})
+				if resp != nil || err == nil {
+					t.Fatalf("expected only a listing error, got resp=%v err=%v", resp, err)
+				}
+				var coded logical.HTTPCodedError
+				if !errors.As(err, &coded) || coded.Code() != tc.wantStatus {
+					t.Errorf("expected coded HTTP %d listing error, got %v", tc.wantStatus, err)
+				}
+				got := err.Error()
+				for _, forbidden := range []string{upstreamText, privateHost, testAccountID, parentToken} {
+					if strings.Contains(strings.ToLower(got), strings.ToLower(forbidden)) {
+						t.Fatalf("error leaked %q: %q", forbidden, got)
+					}
+				}
+				want := fmt.Sprintf("error listing cloudflare permission groups: cloudflare API GET failed (status %d, code 7003)", tc.upstream)
+				if got != want {
+					t.Fatalf("listing error = %q, want %q", got, want)
+				}
+			})
 		}
 	})
 }

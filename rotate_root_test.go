@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -369,6 +370,98 @@ func TestRotateRootWALPreflight(t *testing.T) {
 	}
 	if cfg, _ := getConfig(ctx, storage); cfg.APIToken != "OLD" {
 		t.Fatalf("config changed on an aborted rotation")
+	}
+}
+
+func TestRotateRootRollErrors(t *testing.T) {
+	const (
+		oldValue = "synthetic-parent"
+		tokID    = "abcdef0123456789abcdef0123456789"
+		refusal  = `{"success":false,"errors":[{"code":7003,"message":"synthetic upstream text"}]}`
+	)
+	for _, tc := range []struct {
+		name       string
+		upstream   int
+		body       string
+		retryAfter string
+		wantStatus int
+	}{
+		{"bad_request", http.StatusBadRequest, refusal, "", http.StatusBadGateway},
+		{"unauthorized", http.StatusUnauthorized, refusal, "", http.StatusBadGateway},
+		{"forbidden", http.StatusForbidden, refusal, "", http.StatusBadGateway},
+		{"not_found", http.StatusNotFound, refusal, "", http.StatusBadGateway},
+		{"rate_limited", http.StatusTooManyRequests, refusal, "300", http.StatusTooManyRequests},
+		{"timeout", http.StatusRequestTimeout, refusal, "", 0},
+		{"server_error", http.StatusBadGateway, refusal, "", 0},
+		{"malformed_rate_limit", http.StatusTooManyRequests, `{"success":`, "0", 0},
+		{"missing_value", http.StatusOK, `{"success":true}`, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rolls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens/verify") &&
+					r.Header.Get("Authorization") == "Bearer "+oldValue:
+					writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"`+tokID+`","status":"active"}}`)
+				case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/tokens/"+tokID+"/value"):
+					rolls.Add(1)
+					w.Header().Set("Retry-After", tc.retryAfter)
+					writeEnvelope(w, tc.upstream, tc.body)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			b, storage := newTestBackendWithAPI(t, srv.URL)
+			ctx := context.Background()
+			mustWrite(t, ctx, b, storage, "config", map[string]any{
+				"cloudflare_account_id": testAccountID,
+				"cloudflare_api_token":  oldValue,
+				"disable_periodic_tidy": true,
+			})
+			resp, err := rotate(ctx, b, storage)
+			if resp != nil || err == nil {
+				t.Fatalf("expected only a roll error, got resp=%v err=%v", resp, err)
+			}
+			var coded logical.HTTPCodedError
+			if tc.wantStatus == 0 {
+				if errors.As(err, &coded) || !strings.Contains(err.Error(), "outcome is unknown") {
+					t.Errorf("expected an uncoded unknown-outcome error, got %v", err)
+				}
+			} else {
+				if !errors.As(err, &coded) || coded.Code() != tc.wantStatus {
+					t.Errorf("expected coded HTTP %d refusal, got %v", tc.wantStatus, err)
+				}
+				want := fmt.Sprintf("Cloudflare refused the roll: cloudflare API PUT failed (status %d, code 7003)", tc.upstream)
+				if !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "synthetic upstream text") {
+					t.Errorf("expected safe refusal message containing %q, got %v", want, err)
+				}
+			}
+			if cfg, err := getConfig(ctx, storage); err != nil || cfg == nil || cfg.APIToken != oldValue {
+				t.Fatalf("failed roll did not preserve the stored credential (read error: %v)", err)
+			}
+			if got := rolls.Load(); got != 1 {
+				t.Errorf("expected one roll attempt, got %d", got)
+			}
+			if ids, err := framework.ListWAL(ctx, storage); err != nil || len(ids) != 1 {
+				t.Fatalf("expected one recovery WAL entry before rollback, got %v (err=%v)", ids, err)
+			}
+			if tc.wantStatus != 0 {
+				resp, err := b.HandleRequest(ctx, &logical.Request{
+					Operation: logical.RollbackOperation,
+					Storage:   storage,
+					Data:      map[string]any{"immediate": true},
+				})
+				if err != nil || (resp != nil && resp.IsError()) {
+					t.Fatalf("rollback failed: resp=%v err=%v", resp, err)
+				}
+				if ids, err := framework.ListWAL(ctx, storage); err != nil || len(ids) != 0 {
+					t.Fatalf("rollback should remove the WAL after verifying the old credential, got %v (err=%v)", ids, err)
+				}
+			}
+		})
 	}
 }
 
