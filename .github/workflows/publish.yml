@@ -465,9 +465,12 @@ jobs:
         # the linux/amd64 and linux/arm64/v8 images (freshly pushed, or
         # already published during partial recovery), extract each binary,
         # and compare its hash against the checksums.txt about to be
-        # attested and uploaded.
+        # attested and uploaded. Also exercise the image's entrypoint on
+        # the native amd64 runner.
         env:
           IMAGE: ghcr.io/rknightion/openbao-plugin-secrets-cloudflare:${{ needs.build.outputs.release-tag }}
+          RELEASE_TAG: ${{ needs.build.outputs.release-tag }}
+          BUILD_COMMIT: ${{ needs.build.outputs.source-commit }}
         run: |
           set -euo pipefail
           scratch=$(mktemp -d)
@@ -509,6 +512,16 @@ jobs:
               exit 1
             fi
             echo "verified: image ${arch} binary matches checksums.txt ($actual)"
+
+            if [ "$arch" = amd64 ]; then
+              output=$(docker run --rm --platform "$platform" --pull=never --network=none "$IMAGE" --version)
+              expected="openbao-plugin-secrets-cloudflare ${RELEASE_TAG#v} (commit ${BUILD_COMMIT})"
+              if [ "$output" != "$expected" ]; then
+                printf '::error::unexpected image --version output: got %q, want %q\n' "$output" "$expected"
+                exit 1
+              fi
+              printf 'verified: image %s\n' "$output"
+            fi
           done
 
       # Attestations are separate artifacts: they add no input to the build and
