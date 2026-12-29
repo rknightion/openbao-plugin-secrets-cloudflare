@@ -121,6 +121,13 @@ jobs:
       contents: read
     uses: rknightion/.github/.github/workflows/privacy-sweep.yml@5219cef42be4ef05913f17b3a601b6abf7e1f003 # v1.69.13
 
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: rknightion/.github/.github/workflows/dependency-review.yml@5219cef42be4ef05913f17b3a601b6abf7e1f003 # v1.69.13
+
   # zizmor fails a pull request on any finding (enforce); push runs upload SARIF instead.
   zizmor:
     permissions:
@@ -133,7 +140,7 @@ jobs:
 
   ci-success:
     if: always()
-    needs: [test, image, integration, privacy-sweep, zizmor]
+    needs: [test, image, integration, privacy-sweep, dependency-review, zizmor]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -160,10 +167,11 @@ jobs:
       - name: Fail if a pull request check did not run
         if: ${{ always() && github.event_name == 'pull_request' }}
         env:
+          DEPENDENCY_REVIEW: ${{ needs.dependency-review.result }}
           PRIVACY_SWEEP: ${{ needs.privacy-sweep.result }}
           ZIZMOR: ${{ needs.zizmor.result }}
         run: |
-          if [[ "$PRIVACY_SWEEP" != "success" || "$ZIZMOR" != "success" ]]; then
-            echo "privacy-sweep: ${PRIVACY_SWEEP}, zizmor: ${ZIZMOR}; all must pass on a pull request"
+          if [[ "$DEPENDENCY_REVIEW" != "success" || "$PRIVACY_SWEEP" != "success" || "$ZIZMOR" != "success" ]]; then
+            echo "dependency-review: ${DEPENDENCY_REVIEW}, privacy-sweep: ${PRIVACY_SWEEP}, zizmor: ${ZIZMOR}; all must pass on a pull request"
             exit 1
           fi
