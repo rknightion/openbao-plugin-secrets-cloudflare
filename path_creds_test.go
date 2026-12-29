@@ -1700,6 +1700,30 @@ func TestCredsAllowedPermissionGroups(t *testing.T) {
 			"token_type": tokenTypeAccount,
 			"policies":   acctPolicy(`[{"id":"` + dnsReadID + `"}]`),
 		})
+		mustWrite(t, ctx, b, storage, "role/allowed-padded-id", map[string]interface{}{
+			"token_type": tokenTypeAccount,
+			"policies":   acctPolicy(`[{"id":" ` + dnsReadID + `\t"}]`),
+		})
+		t.Run("padded_id_is_stored_trimmed_and_mints", func(t *testing.T) {
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.ReadOperation,
+				Path:      "role/allowed-padded-id",
+				Storage:   storage,
+			})
+			if err != nil || resp == nil || resp.IsError() {
+				t.Fatalf("read padded role: err=%v resp=%v", err, resp)
+			}
+			var stored []policy
+			if err := json.Unmarshal(resp.Data["policies"].(json.RawMessage), &stored); err != nil {
+				t.Fatalf("decode stored policies: %v", err)
+			}
+			if got := stored[0].PermissionGroups[0].ID; got != dnsReadID {
+				t.Errorf("stored permission group ID = %q, want %q", got, dnsReadID)
+			}
+			if creds := mustCreds(t, ctx, b, storage, "allowed-padded-id"); creds == nil || creds.Secret == nil {
+				t.Fatal("padded role did not mint credentials")
+			}
+		})
 		mustWrite(t, ctx, b, storage, "role/allowed-name", map[string]interface{}{
 			"token_type": tokenTypeAccount,
 			"policies":   acctPolicy(`[{"name":"DNS Read"}]`),
