@@ -127,7 +127,7 @@ func pathConfig(b *cloudflareBackend) *framework.Path {
 		Fields: map[string]*framework.FieldSchema{
 			"cloudflare_account_id": {
 				Type:        framework.TypeString,
-				Description: "Cloudflare account ID that owns account-context tokens. Required together with cloudflare_api_token.",
+				Description: "Cloudflare account ID that owns account-context tokens. Required together with cloudflare_api_token or the OAuth mode settings.",
 				DisplayAttrs: &framework.DisplayAttributes{
 					Name: "Cloudflare Account ID",
 				},

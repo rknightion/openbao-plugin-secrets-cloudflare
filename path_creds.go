@@ -304,7 +304,7 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 	if role.R2S3Credentials {
 		resp.Data["r2_access_key_id"] = token.ID
 		resp.Data["r2_secret_access_key"] = r2SecretAccessKey(token.Value)
-		r2AccountID := scope.AccountID
+		r2AccountID := role.AccountID
 		if r2AccountID == "" {
 			r2AccountID = config.AccountID
 		}
