@@ -6,6 +6,7 @@ ci-budget: 8m
 grafana-stack: none
 tracker: github
 landing: pr
+guarded-paths: backend.go, client.go, fields.go, oauth.go, path_config.go, path_config_oauth.go, path_creds.go, path_permission_groups.go, path_roles.go, path_tidy.go, r2.go, secret_token.go, validate.go, Containerfile, .github/privacy/**, .github/workflows/arm-automerge.yml, .github/workflows/auto-rc.yml, .github/workflows/ghcr-cleanup.yml, .github/workflows/publish.yml, .github/workflows/release-please.yml, LOOP.md
 
 Public repository and credential broker: never include real Cloudflare account IDs, zone IDs, token
 IDs, API tokens, email addresses, private hostnames, or non-RFC-5737/3849 IP addresses in any
